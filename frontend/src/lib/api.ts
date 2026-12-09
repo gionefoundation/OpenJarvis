@@ -58,14 +58,26 @@ export async function initApiBase(): Promise<void> {
 
 const DESKTOP_API_FALLBACK = 'http://127.0.0.1:8000';
 
-const getSettingsApiUrl = (): string => {
+let cachedSettingsRaw: string | null = null;
+let cachedSettingsObj: Record<string, unknown> | null = null;
+
+function readCachedSettings(): Record<string, unknown> | null {
   try {
     const raw = localStorage.getItem('openjarvis-settings');
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed.apiUrl) return parsed.apiUrl.replace(/\/+$/, '');
-    }
-  } catch {}
+    if (raw === cachedSettingsRaw) return cachedSettingsObj;
+    cachedSettingsRaw = raw;
+    cachedSettingsObj = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+    return cachedSettingsObj;
+  } catch {
+    return null;
+  }
+}
+
+const getSettingsApiUrl = (): string => {
+  const parsed = readCachedSettings();
+  if (parsed && typeof parsed.apiUrl === 'string' && parsed.apiUrl) {
+    return parsed.apiUrl.replace(/\/+$/, '');
+  }
   return '';
 };
 
@@ -83,13 +95,8 @@ export const getBase = (): string => {
 // same settings blob as the API URL, with an optional build-time env override.
 // Returns '' when unset, so a keyless local server keeps working unchanged.
 export const getApiKey = (): string => {
-  try {
-    const raw = localStorage.getItem('openjarvis-settings');
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed.apiKey) return String(parsed.apiKey);
-    }
-  } catch {}
+  const parsed = readCachedSettings();
+  if (parsed && parsed.apiKey) return String(parsed.apiKey);
   if (import.meta.env.VITE_OPENJARVIS_API_KEY) {
     return import.meta.env.VITE_OPENJARVIS_API_KEY as string;
   }
@@ -392,7 +399,19 @@ export interface SpeechHealth {
   reason?: string;
 }
 
+export function speechRecordingFilename(mimeType: string): string {
+  const mime = mimeType.split(';', 1)[0].trim().toLowerCase();
+  const extension = mime === 'audio/ogg' ? 'ogg'
+    : mime === 'audio/mp4' ? 'm4a'
+    : mime === 'audio/wav' || mime === 'audio/x-wav' ? 'wav'
+    : 'webm';
+  return `recording.${extension}`;
+}
+
 export async function transcribeAudio(audioBlob: Blob, filename = 'recording.webm'): Promise<TranscriptionResult> {
+  if (audioBlob.size === 0) {
+    throw new Error('No microphone audio was captured. Please record again and speak for a moment.');
+  }
   if (isTauri()) {
     try {
       const buffer = await audioBlob.arrayBuffer();
@@ -1138,12 +1157,20 @@ export async function getMemoryStats(): Promise<MemoryStats> {
 }
 
 export async function searchMemory(query: string, topK: number = 5): Promise<MemorySearchResult[]> {
-  const res = await apiFetch(`/v1/memory/search`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query, top_k: topK }),
-  });
-  if (!res.ok) throw new Error('Failed to search memory');
+  let res: Response;
+  try {
+    res = await apiFetch(`/v1/memory/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, top_k: topK }),
+    });
+  } catch {
+    throw new Error('Could not reach the OpenJarvis API. Check the server status and API URL, then retry.');
+  }
+  if (!res.ok) {
+    const detail = await memoryErrorDetail(res, 'Memory search failed');
+    throw new Error(`${detail} (HTTP ${res.status})`);
+  }
   const data = await res.json();
   return data.results;
 }
@@ -1168,8 +1195,16 @@ export async function indexMemoryPath(path: string): Promise<{ chunks_indexed: n
 }
 
 export async function getMemoryConfig(): Promise<MemoryConfig> {
-  const res = await apiFetch(`/v1/memory/config`);
-  if (!res.ok) throw new Error('Failed to fetch memory config');
+  let res: Response;
+  try {
+    res = await apiFetch(`/v1/memory/config`);
+  } catch {
+    throw new Error('Could not reach the OpenJarvis API. Check the server status and API URL, then retry.');
+  }
+  if (!res.ok) {
+    const detail = await memoryErrorDetail(res, 'Failed to fetch memory config');
+    throw new Error(`${detail} (HTTP ${res.status})`);
+  }
   return res.json();
 }
 

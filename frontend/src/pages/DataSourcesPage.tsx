@@ -1923,6 +1923,7 @@ function MemorySection() {
   const [searchResults, setSearchResults] = useState<MemorySearchResult[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchDone, setSearchDone] = useState(false);
+  const [searchError, setSearchError] = useState('');
 
   // Index
   const [indexPath, setIndexPath] = useState('');
@@ -1957,13 +1958,15 @@ function MemorySection() {
     if (!searchQuery.trim()) return;
     setSearching(true);
     setSearchDone(false);
+    setSearchError('');
     try {
       const results = await searchMemory(searchQuery.trim());
       setSearchResults(results || []);
       setSearchDone(true);
-    } catch {
+    } catch (error) {
       setSearchResults([]);
       setSearchDone(true);
+      setSearchError(error instanceof Error ? error.message : String(error));
     } finally {
       setSearching(false);
     }
@@ -2128,6 +2131,11 @@ function MemorySection() {
         </div>
 
         {/* Results */}
+        {searchError && (
+          <p role="alert" className="mt-3 text-xs" style={{ color: 'var(--color-error)' }}>
+            {searchError}
+          </p>
+        )}
         {searchDone && searchResults.length === 0 && (
           <div className="flex flex-col items-center py-6 gap-2">
             <Search size={20} style={{ color: 'var(--color-text-tertiary)', opacity: 0.4 }} />

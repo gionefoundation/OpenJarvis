@@ -34,6 +34,7 @@ _BUILTIN_TOOL_MODULES = (
     "user_profile_manage",
     "skill_manage",
     "file_write",
+    "fs_manage",
     "apply_patch",
     "git_tool",
     "db_query",

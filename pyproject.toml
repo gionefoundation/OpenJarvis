@@ -51,6 +51,7 @@ dependencies = [
     "tomlkit>=0.12",
     # IANA time-zone fallback for Windows and minimal container images.
     "tzdata>=2025.3",
+    "edge-tts>=7.0",
     "websockets>=15.0.1",
 ]
 
@@ -114,6 +115,7 @@ desktop = [
     "numpy>=1.24",
     "sounddevice>=0.5",
     "soundfile>=0.12",
+    "kokoro>=0.9",
 ]
 # Local neural TTS. Kokoro pulls spacy/misaki for G2P; espeak-ng must also be
 # present on PATH (brew install espeak-ng) for out-of-dictionary words.

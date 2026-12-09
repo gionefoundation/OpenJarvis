@@ -597,15 +597,44 @@ async def remove_skill(skill_name: str, request: Request):
 sessions_router = APIRouter(prefix="/v1/sessions", tags=["sessions"])
 
 
+def _session_to_dict(session: Any) -> Dict[str, Any]:
+    return {
+        "session_id": getattr(session, "session_id", ""),
+        "user_id": getattr(getattr(session, "identity", None), "user_id", ""),
+        "display_name": getattr(getattr(session, "identity", None), "display_name", ""),
+        "created_at": getattr(session, "created_at", 0.0),
+        "last_activity": getattr(session, "last_activity", 0.0),
+        "message_count": len(getattr(session, "messages", []) or []),
+    }
+
+
+def _sessions_db_path(request: Request):
+    cfg = getattr(request.app.state, "config", None)
+    sess_cfg = getattr(cfg, "sessions", None)
+    db_path = getattr(sess_cfg, "db_path", "") if sess_cfg is not None else ""
+    if db_path:
+        return db_path
+    from openjarvis.core.paths import get_config_dir
+
+    return get_config_dir() / "sessions.db"
+
+
 @sessions_router.get("")
 async def list_sessions(request: Request, limit: int = 20):
     """List active sessions."""
     try:
-        from openjarvis.sessions.store import SessionStore
+        from openjarvis.sessions.session import SessionStore
 
-        store = SessionStore()
-        sessions = store.recent(limit=limit)
-        items = [s.to_dict() if hasattr(s, "to_dict") else str(s) for s in sessions]
+        db_path = _sessions_db_path(request)
+
+        def _query():
+            store = SessionStore(db_path=db_path)
+            try:
+                return [_session_to_dict(s) for s in store.list_sessions(limit=limit)]
+            finally:
+                store.close()
+
+        items = await asyncio.to_thread(_query)
         return {"sessions": items}
     except Exception as exc:
         return {"sessions": [], "error": str(exc)}
@@ -615,13 +644,31 @@ async def list_sessions(request: Request, limit: int = 20):
 async def get_session(session_id: str, request: Request):
     """Get a specific session."""
     try:
-        from openjarvis.sessions.store import SessionStore
+        from openjarvis.sessions.session import SessionStore
 
-        store = SessionStore()
-        session = store.get(session_id)
+        db_path = _sessions_db_path(request)
+
+        def _query():
+            store = SessionStore(db_path=db_path)
+            try:
+                return store.get_session(session_id)
+            finally:
+                store.close()
+
+        session = await asyncio.to_thread(_query)
         if session is None:
             raise HTTPException(status_code=404, detail="Session not found")
-        return session.to_dict() if hasattr(session, "to_dict") else {"id": session_id}
+        payload = _session_to_dict(session)
+        payload["messages"] = [
+            {
+                "role": m.role,
+                "content": m.content,
+                "channel": m.channel,
+                "timestamp": m.timestamp,
+            }
+            for m in (session.messages or [])
+        ]
+        return payload
     except HTTPException:
         raise
     except Exception as exc:
@@ -824,7 +871,9 @@ async def websocket_chat_stream(websocket: WebSocket):
                 )
                 continue
 
-            messages = [{"role": "user", "content": message}]
+            from openjarvis.core.types import Message, Role
+
+            messages = [Message(role=Role.USER, content=message)]
 
             # This WS path streams straight from the engine (no agent /
             # TraceCollector), so record the interaction directly once it
@@ -919,9 +968,12 @@ async def websocket_chat_stream(websocket: WebSocket):
             except WebSocketDisconnect:
                 raise
             except Exception as exc:
-                await websocket.send_json(
-                    {"type": "error", "detail": str(exc)},
-                )
+                try:
+                    await websocket.send_json(
+                        {"type": "error", "detail": str(exc)},
+                    )
+                except Exception:
+                    break
     except WebSocketDisconnect:
         pass  # Client disconnected — nothing to clean up
 
@@ -1011,7 +1063,18 @@ async def transcribe_speech(request: Request):
         raise HTTPException(status_code=400, detail="Missing 'file' field")
 
     audio_bytes = await audio_file.read()
-    language = form.get("language")
+    if not audio_bytes:
+        raise HTTPException(
+            status_code=422,
+            detail="No microphone audio was captured. Please record again and speak for a moment.",
+        )
+    speech_config = getattr(getattr(request.app.state, "config", None), "speech", None)
+    raw_lang = form.get("language")
+    language = (
+        (raw_lang if isinstance(raw_lang, str) else "")
+        or getattr(speech_config, "language", "")
+        or ""
+    ).strip() or None
 
     # Detect format from filename
     filename = getattr(audio_file, "filename", "audio.wav")
@@ -1025,6 +1088,24 @@ async def transcribe_speech(request: Request):
             language=language or None,
         )
     except Exception as exc:
+        error_text = str(exc).lower()
+        if (
+            "end of file" in error_text
+            or "541478725" in error_text
+            or "invalid data found when processing input" in error_text
+        ):
+            logger.warning(
+                "Speech decoder rejected uploaded audio (%d bytes, format=%s)",
+                len(audio_bytes),
+                ext,
+            )
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "The microphone recording was incomplete or could not be decoded. "
+                    "Record again, speak for a moment, then try once more."
+                ),
+            ) from exc
         logger.exception("Speech transcription failed")
         raise HTTPException(
             status_code=500,
@@ -1070,6 +1151,16 @@ async def speech_health(request: Request):
 _MAX_TTS_CHARS = 5000
 
 
+def _tts_failure_detail(backend_id: str, exc: Exception) -> str:
+    """Describe synthesis failures without returning provider error bodies."""
+    status_code = getattr(exc, "status_code", None)
+    if not isinstance(status_code, int):
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+    reason = f"HTTP {status_code}" if isinstance(status_code, int) else type(exc).__name__
+    return f"Speech synthesis failed ({backend_id or 'unknown'}: {reason})"
+
+
 async def _resolve_tts_backend(request: Request):
     """Return a healthy TTS backend, resolved once and cached on app state.
 
@@ -1106,6 +1197,9 @@ async def _resolve_tts_backend(request: Request):
 
     try:
         backend = await asyncio.shield(task)
+    except Exception:
+        logger.debug("TTS discovery failed", exc_info=True)
+        backend = None
     finally:
         if task.done() and getattr(app.state, "tts_resolution_task", None) is task:
             app.state.tts_resolution_task = None
@@ -1148,33 +1242,82 @@ async def synthesize_speech(request: Request, body: SpeechSynthesizeRequest):
             detail=f"Text exceeds {_MAX_TTS_CHARS} characters",
         )
 
+    attempted: set[str] = set()
+    failure_detail = ""
     backend = await _resolve_tts_backend(request)
-    if backend is None:
-        raise HTTPException(
-            status_code=501, detail="No text-to-speech backend available"
-        )
+    while True:
+        if backend is None:
+            if failure_detail:
+                raise HTTPException(status_code=502, detail=failure_detail)
+            raise HTTPException(
+                status_code=501, detail="No text-to-speech backend available"
+            )
 
-    voice_id, speed = _tts_voice_and_speed(request, backend)
-    if body.voice_id:
-        voice_id = body.voice_id
-    if body.speed is not None:
-        speed = body.speed
+        voice_id, speed = _tts_voice_and_speed(request, backend)
+        if body.voice_id:
+            voice_id = body.voice_id
+        if body.speed is not None:
+            speed = body.speed
 
-    try:
-        result = await asyncio.to_thread(
-            backend.synthesize,
-            text,
-            voice_id=voice_id,
-            speed=speed,
-            output_format="wav",
-        )
-    except Exception as exc:
-        logger.exception("Speech synthesis failed")
-        raise HTTPException(status_code=500, detail="Speech synthesis failed") from exc
+        try:
+            backend_id = getattr(backend, "backend_id", "") or ""
+            fmt = "mp3" if backend_id == "edge_tts" else "wav"
+            result = await asyncio.to_thread(
+                backend.synthesize,
+                text,
+                voice_id=voice_id,
+                speed=speed,
+                output_format=fmt,
+            )
+            if not getattr(result, "audio", None):
+                raise RuntimeError("Backend returned no audio")
+            break
+        except Exception as exc:
+            backend_id = getattr(backend, "backend_id", "") or ""
+            failure_detail = _tts_failure_detail(backend_id, exc)
+            logger.warning(
+                "TTS backend %r failed synthesis: %s",
+                backend_id or "unknown",
+                exc,
+                exc_info=True,
+            )
+            if backend_id:
+                attempted.add(backend_id)
+            if backend_id not in {"edge_tts", "kokoro", "openai_tts", "cartesia", "elevenlabs"}:
+                raise HTTPException(
+                    status_code=500,
+                    detail=failure_detail,
+                ) from exc
 
+            app = request.app
+            app.state.tts_backend = None
+            app.state.tts_resolved = False
+
+            from openjarvis.speech._tts_discovery import get_tts_backend, voice_preferences
+
+            config = getattr(app.state, "config", None)
+            if config is None:
+                from openjarvis.core.config import load_config
+
+                config = load_config()
+            preferred, _, _ = voice_preferences(config)
+            backend = await asyncio.to_thread(
+                get_tts_backend, preferred, attempted=attempted
+            )
+            if backend is None:
+                raise HTTPException(
+                    status_code=502,
+                    detail=failure_detail,
+                ) from exc
+            app.state.tts_backend = backend
+            app.state.tts_resolved = True
+            continue
+
+    audio_fmt = (getattr(result, "format", "wav") or "wav").lower()
+    media_type = "audio/mpeg" if audio_fmt == "mp3" else "audio/wav"
     return Response(
         content=result.audio,
-        media_type="audio/wav",
+        media_type=media_type,
         headers={
             "X-Voice-Id": result.voice_id or voice_id,
             "X-Sample-Rate": str(result.sample_rate),

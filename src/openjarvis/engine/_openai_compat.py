@@ -102,17 +102,30 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         try:
             url = f"{self._api_prefix}/chat/completions"
             resp = self._client.post(url, json=payload)
-            if resp.status_code == 400 and "tools" in payload:
+            if (
+                resp.status_code == 400
+                and "tools" in payload
+                and not (
+                    self._stream_400_signals_context_length
+                    and self._is_context_length_response(resp.text)
+                )
+            ):
                 payload.pop("tools", None)
                 payload.pop("tool_choice", None)
                 resp = self._client.post(url, json=payload)
             resp.raise_for_status()
-        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+        except STREAM_TRANSPORT_ERRORS as exc:
             raise EngineConnectionError(
                 f"{self.engine_id} engine not reachable at {self._host}"
             ) from exc
         except httpx.HTTPStatusError as exc:
             error_detail = exc.response.text.strip()
+            if (
+                exc.response.status_code == 400
+                and self._stream_400_signals_context_length
+                and self._is_context_length_response(error_detail)
+            ):
+                self._raise_stream_http_error(400, error_detail)
             if exc.response.status_code == 404:
                 detail_suffix = (
                     f" Response body: {error_detail}" if error_detail else ""
@@ -220,7 +233,10 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
                         chunk = json.loads(data_str)
                     except json.JSONDecodeError:
                         continue
-                    delta = chunk.get("choices", [{}])[0].get("delta", {})
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta", {})
                     content = delta.get("content")
                     if content:
                         yield content
@@ -277,7 +293,8 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
                         chunk = json.loads(data_str)
                     except json.JSONDecodeError:
                         continue
-                    choice = chunk.get("choices", [{}])[0]
+                    choices = chunk.get("choices") or []
+                    choice = choices[0] if choices else {}
                     delta = choice.get("delta", {})
                     finish = choice.get("finish_reason")
                     content = delta.get("content")
@@ -301,7 +318,7 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
 
     def list_models(self) -> List[str]:
         try:
-            resp = self._client.get(f"{self._api_prefix}/models")
+            resp = self._client.get(f"{self._api_prefix}/models", timeout=12.0)
             resp.raise_for_status()
         except (
             httpx.ConnectError,
@@ -320,7 +337,14 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
 
     def health(self) -> bool:
         try:
-            resp = self._client.get(f"{self._api_prefix}/models", timeout=2.0)
+            # Fast-path for multi-provider gateways like OmniRoute whose /v1/models lists ~1000 models
+            try:
+                gw = self._client.get("/api/health", timeout=2.0)
+                if gw.status_code == 200:
+                    return True
+            except Exception:
+                pass
+            resp = self._client.get(f"{self._api_prefix}/models", timeout=3.0)
             return resp.status_code == 200
         except Exception as exc:
             logger.debug(

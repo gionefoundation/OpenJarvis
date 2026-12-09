@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import textwrap
 import time
@@ -74,6 +75,20 @@ class TestInProcessTransport:
 
 
 class TestStdioTransport:
+    def test_stdio_child_does_not_create_console_window(self, tmp_path):
+        script = tmp_path / "quiet_server.py"
+        script.write_text("import time; time.sleep(5)\n")
+        with patch(
+            "openjarvis.mcp.transport.subprocess.Popen", wraps=subprocess.Popen
+        ) as spawn:
+            transport = StdioTransport([sys.executable, str(script)])
+            try:
+                assert spawn.call_args.kwargs["creationflags"] == getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0
+                )
+            finally:
+                transport.close()
+
     def test_send_receive(self, tmp_path):
         """Use a simple Python echo script as the subprocess."""
         script = tmp_path / "echo_server.py"

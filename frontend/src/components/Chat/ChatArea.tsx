@@ -6,8 +6,10 @@ import { StreamingDots } from './StreamingDots';
 import { useAppStore } from '../../lib/store';
 import { shouldAutoplayFinishedReply, useTtsStore } from '../../lib/tts';
 import { stripThinkTags } from '../../lib/message-text';
-import { Sparkles, PanelRightOpen, PanelRightClose, Database, MessageSquare, X } from 'lucide-react';
+import { Sparkles, PanelRightOpen, PanelRightClose, Database, MessageSquare, X, Globe, ShieldCheck } from 'lucide-react';
 import { listConnectors } from '../../lib/connectors-api';
+import { PermissionCenterModal } from './PermissionCenterModal';
+import { getBase, authHeaders } from '../../lib/api';
 
 function getGreeting(): string {
   const hour = new Date().getHours();
@@ -29,25 +31,25 @@ export function ChatArea() {
   const lastScrollTop = useRef(0);
   const isCurrentChatStreaming = streamState.isStreaming && streamState.conversationId === activeId;
 
-  // Autoplay: speak a reply once it is finished, never while it streams -- a
-  // partial sentence would be synthesized and then cut off by the next chunk.
-  // autoSpokenId fences the message so re-renders cannot repeat it.
+  // Autoplay: stream speech in parallel as text prints on UI (dictation effect)
+  // and flush any trailing words once the stream finishes.
   const voiceOutputEnabled = useAppStore((s) => s.settings.voiceOutputEnabled);
   const voiceAutoplay = useAppStore((s) => s.settings.voiceAutoplay);
-  // Probe the backend as soon as voice output is switched on. Without this the
-  // first reply could never autoplay: `available` is only set by ensureHealth,
-  // which until now ran solely from the per-message read-aloud button -- and
-  // that button does not exist until a reply is already on screen.
+  const ttsAvailable = useTtsStore((s) => s.available);
+  // Probe the backend as soon as voice output is switched on.
   useEffect(() => {
     if (!voiceOutputEnabled) return;
     useTtsStore.getState().ensureHealth();
   }, [voiceOutputEnabled]);
 
-  // Speak on the falling edge of a stream -- the moment a reply finishes -- and
-  // never merely because a finished reply happens to be on screen. Opening the
-  // app or switching conversations would otherwise read stale history aloud,
-  // and browsers block that anyway: playback with no preceding user gesture is
-  // rejected outright, so the failure would be silent in both senses.
+  useEffect(() => {
+    if (!isCurrentChatStreaming || activeId === null) return;
+    if (!voiceOutputEnabled || !voiceAutoplay || ttsAvailable !== true) return;
+    if (!streamState.content) return;
+    useTtsStore.getState().feedStream(activeId, streamState.content);
+  }, [isCurrentChatStreaming, activeId, streamState.content, voiceOutputEnabled, voiceAutoplay, ttsAvailable]);
+
+  // Speak or flush on the falling edge of a stream.
   const streamingConversationRef = useRef<string | null>(null);
   useEffect(() => {
     const last = messages[messages.length - 1];
@@ -66,8 +68,6 @@ export function ChatArea() {
 
     if (!last || last.role !== 'assistant' || activeId === null) return;
 
-    // Model loading may still be in flight when a fast reply completes. Wait
-    // for the probe, then confirm that this is still the active finished reply.
     const completedConversationId = activeId;
     const completedMessageId = last.id;
     void tts.ensureHealth().then(() => {
@@ -81,8 +81,7 @@ export function ChatArea() {
 
       const text = stripThinkTags(currentLast.content);
       if (!text) return;
-      currentTts.markAutoSpoken(completedMessageId);
-      void currentTts.speak(completedMessageId, text);
+      currentTts.finishStream(completedConversationId, completedMessageId, currentLast.content);
     });
   }, [activeId, messages, streamState.isStreaming, isCurrentChatStreaming, voiceOutputEnabled, voiceAutoplay]);
   const currentStreamContent = isCurrentChatStreaming ? streamState.content : '';
@@ -90,6 +89,17 @@ export function ChatArea() {
   // Check if any data sources are connected
   const [hasConnectedSources, setHasConnectedSources] = useState<boolean | null>(null);
   const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [permOpen, setPermOpen] = useState(false);
+  const [permTab, setPermTab] = useState<'browser' | 'filesystem' | 'setup'>('browser');
+  const [connectedBrowserTab, setConnectedBrowserTab] = useState<string | null>(null);
+
+  useEffect(() => {
+    const base = getBase();
+    fetch(`${base}/v1/browser/status`, { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => setConnectedBrowserTab(d?.connected_tab?.domain || d?.connected_tab?.title || null))
+      .catch(() => {});
+  }, [permOpen]);
 
   useEffect(() => {
     listConnectors()
@@ -134,8 +144,36 @@ export function ChatArea() {
 
   return (
     <div className="flex flex-col h-full">
-      {/* Toggle bar */}
-      <div className="flex items-center justify-end px-3 py-1.5 shrink-0">
+      {/* Top status & Permission Centre bar */}
+      <div className="flex items-center justify-between px-3 py-1.5 shrink-0 gap-2">
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => { setPermTab('browser'); setPermOpen(true); }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] cursor-pointer transition-colors"
+            style={{
+              background: 'var(--color-surface)',
+              border: '1px solid var(--color-border)',
+              color: connectedBrowserTab ? 'var(--color-accent)' : 'var(--color-text-secondary)',
+            }}
+            title="Manage Brave Gyan- Personal connected tabs & domain permissions"
+          >
+            <Globe size={12} />
+            {connectedBrowserTab ? `Brave: ${connectedBrowserTab}` : 'Brave: Gyan- Personal'}
+          </button>
+          <button
+            onClick={() => { setPermTab('filesystem'); setPermOpen(true); }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] cursor-pointer transition-colors"
+            style={{
+              background: 'var(--color-surface)',
+              border: '1px solid var(--color-border)',
+              color: 'var(--color-text-secondary)',
+            }}
+            title="Open Permission Centre & First-Run Setup"
+          >
+            <ShieldCheck size={12} />
+            Permissions
+          </button>
+        </div>
         <button
           onClick={toggleSystemPanel}
           className="p-1.5 rounded-md transition-colors cursor-pointer"
@@ -145,6 +183,7 @@ export function ChatArea() {
           <PanelIcon size={16} />
         </button>
       </div>
+      <PermissionCenterModal open={permOpen} initialTab={permTab} onClose={() => setPermOpen(false)} />
 
       {/* Data sources banner */}
       {hasConnectedSources === false && !bannerDismissed && (

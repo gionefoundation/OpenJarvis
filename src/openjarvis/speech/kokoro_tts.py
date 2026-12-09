@@ -281,11 +281,8 @@ class KokoroTTSBackend(TTSBackend):
                 samples.append(audio)
 
         if not samples:
-            return TTSResult(
-                audio=b"",
-                format=output_format,
-                voice_id=voice_id,
-                metadata={"backend": "kokoro", "lang_code": lang_code},
+            raise RuntimeError(
+                f"Kokoro produced no audio for voice {voice_id or _DEFAULT_VOICE_ID}"
             )
 
         combined = np.concatenate(samples)

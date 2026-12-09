@@ -301,6 +301,29 @@ class SessionStore:
             )
             self._conn.commit()
 
+    def get_session(self, session_id: str) -> Optional[Session]:
+        """Fetch a single session with its messages by id."""
+        row = self._conn.execute(
+            "SELECT session_id, user_id, display_name,"
+            " channel_ids, created_at, last_activity,"
+            " metadata FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return Session(
+            session_id=row[0],
+            identity=SessionIdentity(
+                user_id=row[1] or "",
+                display_name=row[2] or "",
+                channel_ids=json.loads(row[3]) if row[3] else {},
+            ),
+            messages=self._load_messages(row[0]),
+            created_at=row[4] or 0.0,
+            last_activity=row[5] or 0.0,
+            metadata=json.loads(row[6]) if row[6] else {},
+        )
+
     def list_sessions(
         self,
         *,

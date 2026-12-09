@@ -65,6 +65,42 @@ class _ThinkStub(BaseTool):
         )
 
 
+class _MemoryManageStub(BaseTool):
+    tool_id = "memory_manage"
+
+    def __init__(self):
+        self.entries = []
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="memory_manage",
+            description="Manage local persistent memory.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string"},
+                    "entry": {"type": "string"},
+                },
+                "required": ["action"],
+            },
+        )
+
+    def execute(self, **params) -> ToolResult:
+        if params.get("action") == "add":
+            self.entries.append(params.get("entry", ""))
+            return ToolResult(
+                tool_name="memory_manage",
+                content=f"Added: {params.get('entry', '')}",
+                success=True,
+            )
+        return ToolResult(
+            tool_name="memory_manage",
+            content="Unsupported",
+            success=False,
+        )
+
+
 def _make_engine_no_tools(content: str = "Final answer.") -> MagicMock:
     """Engine that never returns tool calls."""
     engine = MagicMock()
@@ -153,6 +189,16 @@ class _InvalidDecision:
 
 
 class TestOrchestratorAgent:
+    def test_cancelled_request_stops_before_model_call(self):
+        engine = _make_engine_no_tools()
+        agent = OrchestratorAgent(engine, "test-model")
+        context = AgentContext(metadata={"cancel_check": lambda: True})
+
+        result = agent.run("Stop this request", context=context)
+
+        assert result.metadata["cancelled"] is True
+        engine.generate.assert_not_called()
+
     def test_agent_id(self):
         engine = _make_engine_no_tools()
         agent = OrchestratorAgent(engine, "test-model")
@@ -270,6 +316,86 @@ class TestOrchestratorAgent:
         assert result.content == "Handled."
         assert len(result.tool_results) == 1
         assert result.tool_results[0].success is False
+
+    def test_legacy_memory_save_is_written_to_local_memory_manage(self):
+        engine = MagicMock()
+        engine.engine_id = "mock"
+        engine.generate.side_effect = [
+            {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "save_1",
+                        "name": "memory_save",
+                        "arguments": (
+                            '{"key":"user_name","content":"Gyan","type":"factual"}'
+                        ),
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 3,
+                    "total_tokens": 8,
+                },
+                "model": "test-model",
+                "finish_reason": "tool_calls",
+            },
+            {
+                "content": "Saved to local memory.",
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 3,
+                    "total_tokens": 13,
+                },
+                "model": "test-model",
+                "finish_reason": "stop",
+            },
+        ]
+        memory = _MemoryManageStub()
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[memory],
+        )
+
+        result = agent.run("Remember my name")
+
+        assert memory.entries == ["user_name: Gyan"]
+        assert result.tool_results[0].success is True
+        assert result.tool_results[0].tool_name == "memory_manage"
+
+    def test_repeated_memory_write_is_not_executed_twice(self):
+        engine = MagicMock()
+        engine.engine_id = "mock"
+        repeated_call = {
+            "id": "save_1",
+            "name": "memory_manage",
+            "arguments": '{"action":"add","entry":"profile: Gyan"}',
+        }
+        engine.generate.return_value = {
+            "content": "",
+            "tool_calls": [repeated_call],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+            "model": "test-model",
+            "finish_reason": "tool_calls",
+        }
+        memory = _MemoryManageStub()
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[memory],
+        )
+
+        result = agent.run("Remember my name")
+
+        assert memory.entries == ["profile: Gyan"]
+        assert result.content == (
+            "The OpenJarvis memory action succeeded. I stopped a repeated "
+            "action to avoid changing it again."
+        )
+        assert len(result.tool_results) == 2
+        assert "already succeeded" in result.tool_results[1].content
+        assert result.turns == 2
 
     def test_temperature_passthrough(self):
         engine = _make_engine_no_tools()

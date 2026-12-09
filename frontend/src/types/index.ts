@@ -119,6 +119,7 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  images?: string[];
   timestamp: number;
   toolCalls?: ToolCallInfo[];
   researchTraces?: ResearchSearchTrace[];

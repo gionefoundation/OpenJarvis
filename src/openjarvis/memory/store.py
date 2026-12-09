@@ -257,6 +257,8 @@ class LocalFactStore(FactStore):
                 obj = json.loads(line)
             except (json.JSONDecodeError, ValueError):
                 continue  # skip malformed lines rather than crashing
+            if not isinstance(obj, dict):
+                continue
             fact_text = str(obj.get("text", "")).strip()
             if not fact_text:
                 continue
@@ -338,6 +340,47 @@ class LocalFactStore(FactStore):
 
     def add_with_trust(self, text: str, source: str = "", trust: str = "") -> bool:
         return self.add(text, source=source, trust=trust)
+
+    def add_many(self, texts: Iterable[str], source: str = "", trust: str = "") -> int:
+        """Batch-insert facts with a single disk read and atomic rewrite."""
+        cleaned = [(t or "").strip() for t in texts]
+        cleaned = [t for t in cleaned if t]
+        if not cleaned:
+            return 0
+        normalized_trust = (trust or "").strip().lower()
+        added = 0
+        dirty = False
+        now = time.time()
+        with self._lock, _cross_process_lock(self._lock_path()):
+            self._sync_from_disk_locked()
+            by_lower = {fact.text.lower(): fact for fact in self._facts}
+            for text in cleaned:
+                lowered = text.lower()
+                existing = by_lower.get(lowered)
+                if existing is not None:
+                    if normalized_trust not in _RECALLABLE_TIERS and existing.trusted_for_recall:
+                        existing.trust = normalized_trust or TRUST_UNTRUSTED
+                        dirty = True
+                    continue
+                fact = Fact(text=text, source=source, created_at=now, trust=normalized_trust)
+                self._facts.append(fact)
+                by_lower[lowered] = fact
+                added += 1
+                dirty = True
+            if dirty:
+                if len(self._facts) > self._max_facts:
+                    self._facts = self._facts[-self._max_facts :]
+                self._flush()
+        return added
+
+    def add_many_with_trust(
+        self,
+        texts: Iterable[str],
+        source: str = "",
+        trust: str = "",
+    ) -> int:
+        """Store several provenance-aware facts in a single atomic rewrite."""
+        return self.add_many(texts, source=source, trust=trust)
 
     def set_trust(self, index: int, trust: str) -> bool:
         trust = (trust or "").strip().lower()
@@ -437,10 +480,13 @@ def load_configured_facts(config: Any) -> List[Fact]:
         path=getattr(memory, "facts_path", None),
         max_facts=getattr(memory, "max_facts", 1000),
     )
+    # LocalFactStore._load already ran in __init__; avoid a second full parse
+    # when reading from the newly constructed local store.
+    facts = store._facts if isinstance(store, LocalFactStore) else store.list()
     # This helper feeds short-lived model paths (ask, SDK, system
     # orchestrator). Keep the full list available through FactStore.list() for
     # auditing/CLI use, but never return quarantined facts for model recall.
-    return [fact for fact in store.list() if fact.trusted_for_recall]
+    return [fact for fact in facts if fact.trusted_for_recall]
 
 
 __all__ = [

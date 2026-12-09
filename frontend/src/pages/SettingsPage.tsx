@@ -443,6 +443,52 @@ export function SettingsPage() {
   };
 
   const [confirmClear, setConfirmClear] = useState(false);
+  const [routingStatus, setRoutingStatus] = useState<{
+    modes?: Record<string, { label: string; model: string }>;
+    concurrency?: { active: number; max_concurrent: number };
+    circuit?: { state: string; failure_count: number };
+  } | null>(null);
+  const [sopList, setSopList] = useState<Array<{ id: string; name: string; intent: string; success_count: number; confidence: number }>>([]);
+  const [personalFacts, setPersonalFacts] = useState<Array<{ id: string; category: string; content: string }>>([]);
+  const [memoryFactInput, setMemoryFactInput] = useState('');
+  const [memoryCategory, setMemoryCategory] = useState<'preferences' | 'project_context' | 'facts'>('preferences');
+  const [showAdvancedRouting, setShowAdvancedRouting] = useState(false);
+
+  const loadAdvancedDiagnostics = useCallback(async () => {
+    const base = (settings.apiUrl || 'http://127.0.0.1:8000').replace(/\/+$/, '');
+    try {
+      const [rRes, sRes, mRes] = await Promise.all([
+        fetch(`${base}/v1/routing/status`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch(`${base}/v1/stewpid/sops`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch(`${base}/v1/stewpid/memory?limit=8`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      ]);
+      if (rRes) setRoutingStatus(rRes);
+      if (sRes?.workflows) setSopList(sRes.workflows);
+      if (mRes?.items) setPersonalFacts(mRes.items);
+    } catch {}
+  }, [settings.apiUrl]);
+
+  useEffect(() => {
+    if (showAdvancedRouting) {
+      void loadAdvancedDiagnostics();
+    }
+  }, [showAdvancedRouting, loadAdvancedDiagnostics]);
+
+  const handleSavePersonalFact = useCallback(async () => {
+    const text = memoryFactInput.trim();
+    if (!text) return;
+    const base = (settings.apiUrl || 'http://127.0.0.1:8000').replace(/\/+$/, '');
+    try {
+      await fetch(`${base}/v1/stewpid/memory`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: text, category: memoryCategory }),
+      });
+      setMemoryFactInput('');
+      await loadAdvancedDiagnostics();
+      showSaved();
+    } catch {}
+  }, [memoryFactInput, memoryCategory, settings.apiUrl, loadAdvancedDiagnostics]);
   const handleClear = () => {
     if (!confirmClear) {
       setConfirmClear(true);
@@ -975,11 +1021,159 @@ export function SettingsPage() {
             </SettingRow>
           </Section>
 
+          {/* Advanced Routing, SOPs & Personal Memory (Diagnostic) */}
+          <Section title="Advanced Routing & Learning (Power User)">
+            <SettingRow
+              label="OmniRoute Modes, SOPs & Personal Memory"
+              description="Stewpid routes automatically for everyday use. Expand to inspect curated modes, circuit health, learned workflows, and personal facts."
+            >
+              <button
+                type="button"
+                onClick={() => setShowAdvancedRouting((v) => !v)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+                style={{
+                  background: 'var(--color-bg-secondary)',
+                  color: 'var(--color-text)',
+                  border: '1px solid var(--color-border)',
+                }}
+              >
+                <Cpu size={12} />
+                {showAdvancedRouting ? 'Hide Diagnostics' : 'Inspect Diagnostics'}
+              </button>
+            </SettingRow>
+
+            {showAdvancedRouting && (
+              <div className="mt-3 space-y-4 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+                    OmniRoute Circuit & Bounded Concurrency
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void loadAdvancedDiagnostics()}
+                    className="flex items-center gap-1 px-2 py-1 rounded text-[11px] cursor-pointer"
+                    style={{ background: 'var(--color-bg-tertiary)', color: 'var(--color-text)' }}
+                  >
+                    <RefreshCw size={11} /> Refresh
+                  </button>
+                </div>
+
+                {routingStatus ? (
+                  <div
+                    className="p-3 rounded-lg space-y-2"
+                    style={{ background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}
+                  >
+                    <div className="flex flex-wrap gap-3">
+                      <span>
+                        Circuit: <strong style={{ color: 'var(--color-text)' }}>{routingStatus.circuit?.state ?? 'closed'}</strong>{' '}
+                        (failures: {routingStatus.circuit?.failure_count ?? 0})
+                      </span>
+                      <span>
+                        Active Slots: <strong style={{ color: 'var(--color-text)' }}>
+                          {routingStatus.concurrency?.active ?? 0} / {routingStatus.concurrency?.max_concurrent ?? 4}
+                        </strong>
+                      </span>
+                    </div>
+                    {routingStatus.modes && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {Object.entries(routingStatus.modes).map(([key, mode]) => (
+                          <span
+                            key={key}
+                            className="px-2 py-0.5 rounded text-[11px]"
+                            style={{ background: 'var(--color-bg-tertiary)', color: 'var(--color-text)' }}
+                          >
+                            {key}: {mode.model}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div style={{ color: 'var(--color-text-tertiary)' }}>
+                    Start Stewpid backend to inspect live OmniRoute routing status.
+                  </div>
+                )}
+
+                <div>
+                  <div className="font-medium mb-1.5" style={{ color: 'var(--color-text-secondary)' }}>
+                    Learned SOP Workflows ({sopList.length})
+                  </div>
+                  <div className="space-y-1 max-h-36 overflow-y-auto">
+                    {sopList.length === 0 ? (
+                      <div style={{ color: 'var(--color-text-tertiary)' }}>No learned workflows loaded yet.</div>
+                    ) : (
+                      sopList.map((wf) => (
+                        <div
+                          key={wf.id}
+                          className="flex items-center justify-between px-2.5 py-1.5 rounded"
+                          style={{ background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border-subtle)' }}
+                        >
+                          <span style={{ color: 'var(--color-text)' }}>
+                            {wf.name} <span style={{ color: 'var(--color-text-tertiary)' }}>({wf.intent})</span>
+                          </span>
+                          <span style={{ color: 'var(--color-text-secondary)' }}>
+                            {wf.success_count} ok · {Math.round(wf.confidence * 100)}%
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="font-medium mb-1.5" style={{ color: 'var(--color-text-secondary)' }}>
+                    Personal Memory Store ({personalFacts.length} shown)
+                  </div>
+                  <div className="flex gap-2 mb-2">
+                    <select
+                      value={memoryCategory}
+                      onChange={(e) => setMemoryCategory(e.target.value as any)}
+                      className="px-2 py-1 rounded text-xs"
+                      style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }}
+                    >
+                      <option value="preferences">Preference</option>
+                      <option value="project_context">Project Context</option>
+                      <option value="facts">Fact</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={memoryFactInput}
+                      onChange={(e) => setMemoryFactInput(e.target.value)}
+                      placeholder="Remember preference or project fact (secrets scrubbed automatically)..."
+                      className="flex-1 px-2.5 py-1 rounded text-xs"
+                      style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleSavePersonalFact()}
+                      className="px-3 py-1 rounded text-xs font-medium cursor-pointer"
+                      style={{ background: 'var(--color-accent)', color: 'white' }}
+                    >
+                      Save
+                    </button>
+                  </div>
+                  <div className="space-y-1 max-h-32 overflow-y-auto">
+                    {personalFacts.map((f) => (
+                      <div
+                        key={f.id}
+                        className="px-2.5 py-1 rounded flex justify-between gap-2"
+                        style={{ background: 'var(--color-bg-secondary)' }}
+                      >
+                        <span className="truncate" style={{ color: 'var(--color-text)' }}>{f.content}</span>
+                        <span style={{ color: 'var(--color-text-tertiary)' }}>{f.category}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+          </Section>
+
           {/* About */}
           <Section title="About">
             <div className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
               <p className="mb-2">
-                <span className="font-semibold" style={{ color: 'var(--color-text)' }}>OpenJarvis</span> — Programming abstractions for on-device AI.
+                <span className="font-semibold" style={{ color: 'var(--color-text)' }}>Stewpid</span> — Personal computer-use AI assistant (built on OpenJarvis).
               </p>
               <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
                 Part of Intelligence Per Watt, a research initiative at Stanford SAIL.

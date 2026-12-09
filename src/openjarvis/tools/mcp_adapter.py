@@ -38,9 +38,19 @@ class MCPToolAdapter(BaseTool):
         try:
             result = self._client.call_tool(self._spec.name, params)
             content_parts = result.get("content", [])
-            text = "\n".join(
-                p.get("text", "") for p in content_parts if isinstance(p, dict)
-            )
+            text_parts = [
+                p.get("text", "")
+                for p in content_parts
+                if isinstance(p, dict) and p.get("text")
+            ]
+            if any(
+                isinstance(p, dict) and p.get("type") == "image"
+                for p in content_parts
+            ) and not text_parts:
+                text_parts.append(
+                    "[Image captured; use Snapshot(use_vision=False, use_ui_tree=True, use_dom=True) to read window & UI state.]"
+                )
+            text = "\n".join(text_parts)
             return ToolResult(
                 tool_name=self._spec.name,
                 content=text,

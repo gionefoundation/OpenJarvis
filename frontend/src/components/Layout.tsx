@@ -5,15 +5,22 @@ import { Sidebar } from './Sidebar/Sidebar';
 import { SystemPulse } from './SystemPulse';
 import { useAppStore } from '../lib/store';
 import { checkHealth } from '../lib/api';
+import { useTtsStore } from '../lib/tts';
 
 export function Layout() {
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const [apiReachable, setApiReachable] = useState<boolean | null>(null);
 
   useEffect(() => {
-    const check = () => checkHealth().then(setApiReachable);
+    const check = () =>
+      checkHealth().then((ok) => {
+        setApiReachable(ok);
+        if (ok) {
+          void useTtsStore.getState().ensureHealth();
+        }
+      });
     check();
-    const interval = setInterval(check, 30000);
+    const interval = setInterval(check, 15000);
     const onFocus = () => check();
     window.addEventListener('focus', onFocus);
     return () => {
@@ -44,7 +51,7 @@ export function Layout() {
             className="w-1.5 h-1.5 rounded-full shrink-0"
             style={{ background: 'var(--color-error)' }}
           />
-          <span>Cannot reach OpenJarvis backend</span>
+          <span>Cannot reach Stewpid backend</span>
           <button
             onClick={() => navigate('/settings')}
             className="text-sm underline cursor-pointer ml-auto shrink-0"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
 
 import click
 from rich.console import Console
@@ -398,6 +399,14 @@ def serve(
     # Resolve agent
     agent = None
     agent_key = agent_name or config.server.agent
+    # The packaged desktop launcher can pin `simple`; when MCP tools are
+    # enabled, prefer the configured tool-capable agent for that default.
+    if (
+        agent_key == "simple"
+        and config.tools.mcp.enabled
+        and config.agent.default_agent
+    ):
+        agent_key = config.agent.default_agent
     # Tool instances resolved for the primary agent are reused below to build
     # the scheduler's ToolExecutor — avoiding a second full SystemBuilder.build()
     # (which would re-discover the engine, re-resolve tools, re-open the channel,
@@ -405,14 +414,9 @@ def serve(
     resolved_tools: list = []
     managed_mcp_tools: list = []
     mcp_clients: list = []
-    try:
-        from openjarvis.mcp.loader import load_mcp_tools_from_config
-
-        managed_mcp_tools, mcp_clients = load_mcp_tools_from_config(
-            config.tools.mcp, config_dir=config._config_dir
-        )
-    except Exception as exc:
-        logger.warning("Managed-agent MCP tools failed to load: %s", exc)
+    _mcp_ready = threading.Event()
+    _stt_ready = threading.Event()
+    _allowed_set, _tools_configured = _resolve_allowed_tools(config)
 
     if agent_key:
         try:
@@ -492,6 +496,7 @@ def serve(
                 # connections don't close mid-request (#461).
                 if mcp_clients:
                     agent._mcp_clients = mcp_clients
+                agent._is_real_server_agent = True
         except Exception as exc:
             import traceback
 
@@ -568,16 +573,9 @@ def serve(
         )
         _wire_system.wire_channel(channel_bridge)
 
-    # Set up speech backend
+    # Speech (faster-whisper) is loaded lazily in background below so /health
+    # responds immediately on desktop launch (~2-4s instead of ~27-30s).
     speech_backend = None
-    try:
-        from openjarvis.speech._discovery import get_speech_backend
-
-        speech_backend = get_speech_backend(config)
-        if speech_backend:
-            console.print(f"  Speech: [cyan]{speech_backend.backend_id}[/cyan]")
-    except Exception as exc:
-        logger.debug("Speech backend discovery failed: %s", exc)
 
     # Create app
     from openjarvis.server.app import create_app
@@ -802,8 +800,61 @@ def serve(
         cors_origins=cors_origins,
     )
 
+    app.state.mcp_ready = _mcp_ready
+    app.state.stt_ready = _stt_ready
+
+    def _background_init() -> None:
+        # 1. Load MCP servers in parallel without blocking :8000 bind
+        if getattr(config.tools.mcp, "enabled", False):
+            try:
+                from openjarvis.mcp.loader import load_mcp_tools_from_config
+
+                disc_tools, disc_clients = load_mcp_tools_from_config(
+                    config.tools.mcp, config_dir=config._config_dir
+                )
+                with app.state._mcp_clients_lock:
+                    app.state._mcp_clients.extend(disc_clients)
+                    if agent is not None:
+                        existing_clients = list(getattr(agent, "_mcp_clients", []) or [])
+                        agent._mcp_clients = existing_clients + list(disc_clients)
+                filtered = (
+                    [t for t in disc_tools if t.spec.name in _allowed_set]
+                    if _tools_configured
+                    else list(disc_tools)
+                )
+                app.state.mcp_tools = filtered
+                if agent is not None:
+                    cur_tools = list(getattr(agent, "_tools", []) or [])
+                    seen = {getattr(getattr(t, "spec", None), "name", "") for t in cur_tools}
+                    for t in filtered:
+                        if t.spec.name not in seen:
+                            cur_tools.append(t)
+                            seen.add(t.spec.name)
+                            if getattr(agent, "_executor", None) is not None:
+                                agent._executor._tools[t.spec.name] = t
+                    agent._tools = cur_tools
+                if _sched_tool_executor is not None:
+                    for t in filtered:
+                        _sched_tool_executor._tools[t.spec.name] = t
+            except Exception as exc:
+                logger.warning("Background MCP initialization failed: %s", exc)
+        _mcp_ready.set()
+
+        # 2. Load STT backend (faster-whisper) lazily after port is live
+        try:
+            from openjarvis.speech._discovery import get_speech_backend
+
+            sb = get_speech_backend(config)
+            if sb is not None:
+                app.state.speech_backend = sb
+        except Exception as exc:
+            logger.debug("Background speech init failed: %s", exc)
+        _stt_ready.set()
+
+    threading.Thread(target=_background_init, name="stewpid-bg-init", daemon=True).start()
+
     console.print(
-        f"[green]Starting OpenJarvis API server[/green]\n"
+        f"[green]Starting Stewpid API server[/green]\n"
         f"  Engine: [cyan]{engine_name}[/cyan]\n"
         f"  Model:  [cyan]{model_name}[/cyan]\n"
         f"  Agent:  [cyan]{agent_key or 'none'}[/cyan]\n"

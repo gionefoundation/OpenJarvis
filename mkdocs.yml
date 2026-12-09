@@ -1,12 +1,12 @@
-site_name: OpenJarvis
+site_name: Stewpid
 site_url: https://open-jarvis.github.io/OpenJarvis/
-site_description: Personal AI, On Personal Devices
-site_author: OpenJarvis Contributors
+site_description: Personal Computer-Use AI Assistant
+site_author: Stewpid Contributors
 repo_url: https://github.com/open-jarvis/OpenJarvis
 repo_name: open-jarvis/OpenJarvis
 edit_uri: edit/main/docs/
 
-copyright: Copyright &copy; 2026 OpenJarvis Contributors
+copyright: Copyright &copy; 2026 Stewpid Contributors
 
 theme:
   name: material

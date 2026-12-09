@@ -109,10 +109,7 @@ class HttpRequestTool(BaseTool):
                 success=False,
             )
 
-        headers = {
-            k: os.path.expandvars(v) if isinstance(v, str) else v
-            for k, v in (params.get("headers") or {}).items()
-        }
+        headers = dict(params.get("headers") or {})
         body = params.get("body")
         timeout = params.get("timeout", 30)
 
@@ -239,10 +236,21 @@ class HttpRequestTool(BaseTool):
             if not location:
                 return response
             # Resolve relative redirects against the URL we just fetched.
+            prev_origin = urllib.parse.urlsplit(str(response.url))
             current_url = urllib.parse.urljoin(str(response.url), location)
             ssrf_error = check_ssrf(current_url)
             if ssrf_error:
                 raise _SSRFRedirectError(ssrf_error)
+            next_origin = urllib.parse.urlsplit(current_url)
+            if (prev_origin.scheme, prev_origin.netloc) != (
+                next_origin.scheme,
+                next_origin.netloc,
+            ):
+                headers = {
+                    k: v
+                    for k, v in headers.items()
+                    if k.lower() not in {"authorization", "cookie", "x-api-key"}
+                }
             # Per RFC 7231, 301/302/303 turn the method into GET and drop
             # the body (except for HEAD).
             if response.status_code in (301, 302, 303) and current_method != "HEAD":

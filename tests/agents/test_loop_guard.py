@@ -187,3 +187,24 @@ class TestLoopGuard:
             guard.check_call("x", '{"a": 1}')
         # Guard is still created but check_call still works
         # (the enabled flag is checked at the ToolUsingAgent level)
+
+    def test_compacts_stale_oversized_tool_output_before_max_messages(self):
+        from openjarvis.core.types import Message, Role
+
+        guard, _ = self._make_guard(max_context_messages=100)
+        old_snap = "Cursor Position: (10, 20)\n" + ("X" * 14000)
+        recent_snap = "Cursor Position: (30, 40)\n" + ("Y" * 5000)
+        messages = [
+            Message(role=Role.SYSTEM, content="sys"),
+            Message(role=Role.USER, content="open browser"),
+            Message(role=Role.TOOL, content=old_snap, tool_call_id="t1", name="Snapshot"),
+            Message(role=Role.ASSISTANT, content="clicking"),
+            Message(role=Role.USER, content="ok"),
+            Message(role=Role.ASSISTANT, content="snapshotting"),
+            Message(role=Role.TOOL, content=recent_snap, tool_call_id="t2", name="Snapshot"),
+        ]
+        result = guard.compress_context(messages)
+        assert len(result) == len(messages)
+        assert len(result[2].content) < 500
+        assert "compacted earlier" in result[2].content
+        assert result[6].content == recent_snap

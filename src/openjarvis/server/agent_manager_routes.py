@@ -1479,7 +1479,7 @@ async def _stream_managed_agent(
                 return
 
             # Handle tool calls: execute tools and loop for next turn
-            if tool_call_fragments and current_finish_reason == "tool_calls":
+            if tool_call_fragments and current_finish_reason in ("tool_calls", "stop", None):
                 # Build the assistant message with tool_calls
                 sorted_tcs = [
                     tool_call_fragments[i] for i in sorted(tool_call_fragments.keys())

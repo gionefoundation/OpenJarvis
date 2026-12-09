@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import queue
 import subprocess
 import threading
@@ -73,11 +74,13 @@ class StdioTransport(MCPTransport):
         command: List[str],
         *,
         response_timeout: float = 600.0,
+        env: Optional[dict[str, str]] = None,
     ) -> None:
         if response_timeout <= 0:
             raise ValueError("response_timeout must be positive")
         self._command = command
         self._response_timeout = response_timeout
+        self._env = env
         self._process: Optional[subprocess.Popen[str]] = None
         self._stdout_queue: queue.Queue[Any] = queue.Queue(
             maxsize=self._STDOUT_QUEUE_SIZE
@@ -94,12 +97,24 @@ class StdioTransport(MCPTransport):
 
     def _start(self) -> None:
         """Start the subprocess."""
+        # MCP JSON-RPC uses UTF-8; explicit encoding prevents Windows cp1252
+        # decode crashes on Unicode window titles or web snapshots.
+        child_env = None
+        if self._env:
+            child_env = os.environ.copy()
+            child_env.update({str(k): str(v) for k, v in self._env.items()})
         self._process = subprocess.Popen(
             self._command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=child_env,
+            # MCP servers communicate over stdio and should not create a
+            # separate console window when Stewpid is launched without one.
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         self._reader_thread = threading.Thread(
             target=self._read_stdout,
@@ -186,8 +201,11 @@ class StdioTransport(MCPTransport):
                 raise RuntimeError("Transport process is not running")
 
             line = request.to_json() + "\n"
-            proc.stdin.write(line)
-            proc.stdin.flush()
+            try:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError) as exc:
+                raise RuntimeError("Transport process pipe is closed") from exc
 
             deadline = time.monotonic() + self._response_timeout
             while True:
@@ -225,12 +243,16 @@ class StdioTransport(MCPTransport):
             if proc is None or proc.stdin is None:
                 raise RuntimeError("Transport process is not running")
             line = request.to_json() + "\n"
-            proc.stdin.write(line)
-            proc.stdin.flush()
+            try:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError) as exc:
+                raise RuntimeError("Transport process pipe is closed") from exc
 
     def close(self) -> None:
-        """Terminate the subprocess."""
-        if self._process is not None:
+        """Terminate the subprocess and close inherited stdio pipes."""
+        proc = self._process
+        if proc is not None:
             self._reader_stop.set()
             # Wake a request waiting on the queue before stopping the process.
             try:
@@ -241,18 +263,29 @@ class StdioTransport(MCPTransport):
                     self._stdout_queue.put_nowait(self._STDOUT_EOF)
                 except (queue.Empty, queue.Full):
                     pass
-            self._process.terminate()
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            proc.terminate()
             try:
-                self._process.wait(timeout=5)
+                proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self._process.kill()
-                self._process.wait(timeout=5)
+                proc.kill()
+                proc.wait(timeout=5)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
             if self._reader_thread is not None:
                 self._reader_thread.join(timeout=1)
                 self._reader_thread = None
             self._process = None
         if self._stderr_thread is not None:
-            self._stderr_thread.join(timeout=5)
+            self._stderr_thread.join(timeout=1)
             self._stderr_thread = None
 
 

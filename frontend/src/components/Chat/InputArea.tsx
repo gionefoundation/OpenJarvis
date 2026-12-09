@@ -1,9 +1,9 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { Send, Square, Paperclip, Search } from 'lucide-react';
+import { Send, Square, Paperclip, Search, Camera, Volume2, VolumeX, X as XIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore, generateId } from '../../lib/store';
-import { streamChat, streamResearch } from '../../lib/sse';
-import { fetchSavings } from '../../lib/api';
+import { cancelChatRequest, streamChat, streamResearch } from '../../lib/sse';
+import { authHeaders, fetchSavings, getBase } from '../../lib/api';
 import { listConnectors, getSyncStatus } from '../../lib/connectors-api';
 import { serializeToolCallArguments } from '../../lib/tool-call';
 import {
@@ -13,6 +13,7 @@ import {
 } from '../../lib/chat-telemetry';
 import { MicButton } from './MicButton';
 import { useSpeech } from '../../hooks/useSpeech';
+import { useTtsStore } from '../../lib/tts';
 import type {
   ChatMessage,
   MessageTelemetry,
@@ -80,17 +81,70 @@ function useResearchCorpusSync(enabled: boolean): {
   return state;
 }
 
+interface ImageAttachment {
+  id: string;
+  name: string;
+  dataUrl: string;
+}
+
+const MAX_IMAGES = 4;
+const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+
+async function compressImageFile(file: File): Promise<ImageAttachment> {
+  const rawUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Failed to read image'));
+    reader.readAsDataURL(file);
+  });
+  // Resize safely via Canvas if large or > 1280px
+  return await new Promise<ImageAttachment>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const maxDim = 1280;
+      let { width, height } = img;
+      if (width > maxDim || height > maxDim || file.size > MAX_IMAGE_BYTES) {
+        const scale = Math.min(1, maxDim / Math.max(width, height));
+        width = Math.max(1, Math.round(width * scale));
+        height = Math.max(1, Math.round(height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, width, height);
+          resolve({
+            id: generateId(),
+            name: file.name || 'image.jpg',
+            dataUrl: canvas.toDataURL('image/jpeg', 0.82),
+          });
+          return;
+        }
+      }
+      resolve({ id: generateId(), name: file.name || 'image.png', dataUrl: rawUrl });
+    };
+    img.onerror = () => resolve({ id: generateId(), name: file.name || 'image', dataUrl: rawUrl });
+    img.src = rawUrl;
+  });
+}
+
 export function InputArea() {
   const [input, setInput] = useState('');
+  const [attachments, setAttachments] = useState<ImageAttachment[]>([]);
+  const [dragging, setDragging] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const activeReqIdRef = useRef<string>('');
 
   const activeId = useAppStore((s) => s.activeId);
   const selectedModel = useAppStore((s) => s.selectedModel);
   const streamState = useAppStore((s) => s.streamState);
   const messages = useAppStore((s) => s.messages);
   const speechEnabled = useAppStore((s) => s.settings.speechEnabled);
+  const voiceOutputEnabled = useAppStore((s) => s.settings.voiceOutputEnabled);
+  const voiceAutoplay = useAppStore((s) => s.settings.voiceAutoplay);
+  const updateSettings = useAppStore((s) => s.updateSettings);
   const maxTokens = useAppStore((s) => s.settings.maxTokens);
   const temperature = useAppStore((s) => s.settings.temperature);
   const createConversation = useAppStore((s) => s.createConversation);
@@ -118,12 +172,9 @@ export function InputArea() {
   useEffect(() => {
     if (prevModelRef.current !== selectedModel && streamState.isStreaming) {
       abortRef.current?.abort();
-      if (timerRef.current) {
-        clearInterval(timerRef.current);
-        timerRef.current = null;
-      }
-      resetStream();
       abortRef.current = null;
+      useTtsStore.getState().stop();
+      resetStream();
     }
     prevModelRef.current = selectedModel;
   }, [selectedModel, streamState.isStreaming, resetStream]);
@@ -163,24 +214,77 @@ export function InputArea() {
     el.style.height = Math.min(el.scrollHeight, 200) + 'px';
   }, [input]);
 
+  const addImageFiles = useCallback(async (files: FileList | File[]) => {
+    const imgs = Array.from(files).filter((f) => f.type.startsWith('image/'));
+    if (imgs.length === 0) return;
+    const slots = MAX_IMAGES - attachments.length;
+    if (slots <= 0) {
+      toast.error(`Maximum ${MAX_IMAGES} images per message`);
+      return;
+    }
+    const processed = await Promise.all(imgs.slice(0, slots).map(compressImageFile));
+    setAttachments((prev) => [...prev, ...processed].slice(0, MAX_IMAGES));
+  }, [attachments.length]);
+
+  const handleCaptureScreen = useCallback(async () => {
+    try {
+      const res = await fetch(`${getBase()}/v1/capture/screen`, { headers: authHeaders() });
+      const data = await res.json();
+      if (!data.ok || !data.data_url) {
+        toast.error(data.error || 'Screen capture failed');
+        return;
+      }
+      setAttachments((prev) =>
+        [...prev, { id: generateId(), name: 'screen-capture.jpg', dataUrl: data.data_url }].slice(0, MAX_IMAGES),
+      );
+      toast.success('Screen captured and attached');
+    } catch {
+      toast.error('Unable to capture screen');
+    }
+  }, []);
+
+  const handlePaste = useCallback(
+    (e: React.ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const files: File[] = [];
+      for (const item of Array.from(items)) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length > 0) {
+        e.preventDefault();
+        void addImageFiles(files);
+      }
+    },
+    [addImageFiles],
+  );
+
   const stopStreaming = useCallback(() => {
     abortRef.current?.abort();
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
+    abortRef.current = null;
+    if (activeReqIdRef.current) {
+      void cancelChatRequest(activeReqIdRef.current);
+      activeReqIdRef.current = '';
     }
+    useTtsStore.getState().stop();
     resetStream();
   }, [resetStream]);
 
   const sendMessage = useCallback(async () => {
     const content = input.trim();
-    if (!content || streamState.isStreaming) return;
+    if ((!content && attachments.length === 0) || streamState.isStreaming) return;
     if (!selectedModel) {
       toast.error('Pick a model first (⌘K)');
       return;
     }
 
+    const attachedImages = attachments.map((a) => a.dataUrl);
+    const effectiveText = content || 'Please describe and analyze the attached image(s).';
     setInput('');
+    setAttachments([]);
 
     let convId = activeId;
     if (!convId) {
@@ -190,17 +294,27 @@ export function InputArea() {
     const userMsg: ChatMessage = {
       id: generateId(),
       role: 'user',
-      content,
+      content: effectiveText,
+      images: attachedImages.length > 0 ? attachedImages : undefined,
       timestamp: Date.now(),
     };
     addMessage(convId, userMsg);
 
-    // Build API messages before adding assistant placeholder
+    // Build API messages cleanly (bound history sent to recent messages to avoid bloat)
     const currentMessages = useAppStore.getState().messages;
-    const apiMessages = currentMessages.map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
+    const boundedHistory = currentMessages.slice(-16);
+    const apiMessages = boundedHistory.map((m) => {
+      if (m.role === 'user' && m.images && m.images.length > 0) {
+        return {
+          role: m.role,
+          content: [
+            { type: 'text', text: m.content },
+            ...m.images.map((url) => ({ type: 'image_url', image_url: { url } })),
+          ],
+        };
+      }
+      return { role: m.role, content: m.content };
+    });
 
     const assistantMsg: ChatMessage = {
       id: generateId(),
@@ -213,13 +327,10 @@ export function InputArea() {
 
     // Start streaming
     const startTime = Date.now();
-    const timer = setInterval(() => {
-      setStreamState({ elapsedMs: Date.now() - startTime });
-    }, 100);
-    timerRef.current = timer;
-
     const controller = new AbortController();
     abortRef.current = controller;
+    const reqId = `req-${generateId()}`;
+    activeReqIdRef.current = reqId;
 
     let accumulatedContent = '';
     let usage: TokenUsage | undefined;
@@ -378,7 +489,7 @@ export function InputArea() {
         }
       } else {
       for await (const sseEvent of streamChat(
-        { model: selectedModel, messages: apiMessages, stream: true, temperature, max_tokens: maxTokens },
+        { model: selectedModel, messages: apiMessages, stream: true, temperature, max_tokens: maxTokens, request_id: activeReqIdRef.current },
         controller.signal,
       )) {
         const eventName = sseEvent.event;
@@ -499,6 +610,9 @@ export function InputArea() {
       };
       // audioMeta comes from the completion itself, above: the server sets it
       // only when this run produced audio.
+      if (abortRef.current !== controller) {
+        return;
+      }
 
       updateLastAssistant(
         convId,
@@ -510,10 +624,6 @@ export function InputArea() {
         researchTraces.length > 0 ? researchTraces : undefined,
         researchSourcesByRef.size > 0 ? flushSources() : undefined,
       );
-      if (timerRef.current) {
-        clearInterval(timerRef.current);
-        timerRef.current = null;
-      }
       resetStream();
       useAppStore.getState().addLogEntry({
         timestamp: Date.now(), level: 'info', category: 'chat',
@@ -533,6 +643,7 @@ export function InputArea() {
     }
   }, [
     input,
+    attachments,
     activeId,
     selectedModel,
     streamState.isStreaming,
@@ -554,9 +665,37 @@ export function InputArea() {
   };
 
   return (
-    <div className="px-4 pb-4 pt-2" style={{ maxWidth: 'var(--chat-max-width)', margin: '0 auto', width: '100%' }}>
+    <div
+      className="px-4 pb-4 pt-2"
+      style={{ maxWidth: 'var(--chat-max-width)', margin: '0 auto', width: '100%' }}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragging(false);
+        if (e.dataTransfer?.files?.length) {
+          void addImageFiles(e.dataTransfer.files);
+        }
+      }}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        hidden
+        onChange={(e) => {
+          if (e.target.files?.length) {
+            void addImageFiles(e.target.files);
+            e.target.value = '';
+          }
+        }}
+      />
       <div className="mb-2 flex flex-col gap-1">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
             onClick={() => setDeepResearch(!deepResearch)}
@@ -573,7 +712,61 @@ export function InputArea() {
             <Search size={12} />
             Deep Research
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !(voiceOutputEnabled && voiceAutoplay);
+              updateSettings({ voiceOutputEnabled: next, voiceAutoplay: next });
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs transition-colors cursor-pointer"
+            style={{
+              background: voiceOutputEnabled && voiceAutoplay ? 'var(--color-accent-subtle)' : 'transparent',
+              border: `1px solid ${voiceOutputEnabled && voiceAutoplay ? 'var(--color-accent)' : 'var(--color-border)'}`,
+              color: voiceOutputEnabled && voiceAutoplay ? 'var(--color-accent)' : 'var(--color-text-tertiary)',
+            }}
+            title="Toggle streaming voice dictation output"
+          >
+            {voiceOutputEnabled && voiceAutoplay ? <Volume2 size={12} /> : <VolumeX size={12} />}
+            Voice Auto-Speak
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleCaptureScreen()}
+            disabled={streamState.isStreaming}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs transition-colors cursor-pointer"
+            style={{
+              background: 'transparent',
+              border: '1px solid var(--color-border)',
+              color: 'var(--color-text-tertiary)',
+            }}
+            title="Capture screen as explicit image attachment"
+          >
+            <Camera size={12} />
+            Capture Screen
+          </button>
         </div>
+        {attachments.length > 0 && (
+          <div className="flex flex-wrap gap-2 mt-1">
+            {attachments.map((att) => (
+              <div
+                key={att.id}
+                className="relative group rounded-lg overflow-hidden border"
+                style={{ borderColor: 'var(--color-border)', background: 'var(--color-surface)' }}
+              >
+                <img src={att.dataUrl} alt={att.name} className="h-14 w-14 object-cover" />
+                <button
+                  type="button"
+                  onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                  className="absolute top-0.5 right-0.5 p-0.5 rounded-full cursor-pointer"
+                  style={{ background: 'rgba(0,0,0,0.65)', color: 'white' }}
+                  title="Remove image"
+                >
+                  <XIcon size={10} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         {deepResearch && corpusSync.syncing && corpusSync.itemsSynced > 0 && (
           <div
             className="text-[11px] leading-snug"
@@ -591,16 +784,27 @@ export function InputArea() {
         className="flex items-center gap-2 rounded-2xl px-4 py-3 transition-shadow"
         style={{
           background: 'var(--color-input-bg)',
-          border: '1px solid var(--color-input-border)',
+          border: `1px solid ${dragging ? 'var(--color-accent)' : 'var(--color-input-border)'}`,
           boxShadow: 'var(--shadow-sm)',
         }}
       >
+        <button
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
+          disabled={streamState.isStreaming}
+          className="p-1.5 rounded-lg transition-colors shrink-0 cursor-pointer"
+          style={{ color: 'var(--color-text-tertiary)' }}
+          title="Attach images (or drag/drop / Ctrl+V paste)"
+        >
+          <Paperclip size={16} />
+        </button>
         <textarea
           ref={textareaRef}
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={selectedModel ? 'Message OpenJarvis...' : 'Pick a model first (⌘K)...'}
+          onPaste={handlePaste}
+          placeholder={selectedModel ? 'Message Stewpid...' : 'Pick a model first (⌘K)...'}
           rows={1}
           className="flex-1 bg-transparent outline-none resize-none text-sm leading-relaxed"
           style={{ color: 'var(--color-text)', maxHeight: '200px' }}
@@ -625,12 +829,12 @@ export function InputArea() {
             />
             <button
               onClick={sendMessage}
-              disabled={streamState.isStreaming || !input.trim() || modelLoading || !selectedModel}
+              disabled={streamState.isStreaming || (!input.trim() && attachments.length === 0) || modelLoading || !selectedModel}
               title={selectedModel ? 'Send message' : 'Pick a model first (⌘K)'}
               className="p-2 rounded-xl transition-colors shrink-0 cursor-pointer disabled:opacity-30 disabled:cursor-default"
               style={{
-                background: input.trim() ? 'var(--color-accent)' : 'var(--color-bg-tertiary)',
-                color: input.trim() ? 'white' : 'var(--color-text-tertiary)',
+                background: input.trim() || attachments.length > 0 ? 'var(--color-accent)' : 'var(--color-bg-tertiary)',
+                color: input.trim() || attachments.length > 0 ? 'white' : 'var(--color-text-tertiary)',
               }}
             >
               <Send size={16} />
@@ -641,7 +845,7 @@ export function InputArea() {
       <div className="flex items-center justify-center mt-2 text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
         <span>
           <kbd className="font-mono">Enter</kbd> to send &middot;{' '}
-          <kbd className="font-mono">Shift+Enter</kbd> for new line
+          <kbd className="font-mono">Shift+Enter</kbd> for new line &middot; Drop/paste images
         </span>
       </div>
     </div>

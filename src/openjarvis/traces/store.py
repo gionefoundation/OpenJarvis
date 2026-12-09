@@ -138,9 +138,23 @@ class TraceStore:
         # operations on one connection, so use a lock too.
         self._db_lock = threading.RLock()
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        self._conn.execute("PRAGMA busy_timeout=30000")
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute(_CREATE_TRACES)
         self._conn.execute(_CREATE_STEPS)
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trace_steps_trace_id "
+            "ON trace_steps(trace_id, step_index)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_traces_started_at "
+            "ON traces(started_at DESC)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_traces_agent_started "
+            "ON traces(agent, started_at DESC)"
+        )
         self._conn.execute(_CREATE_FTS)
         self._conn.execute(_FTS_SYNC_INSERT)
         # Databases created before the delete/update triggers existed carry an
@@ -258,7 +272,34 @@ class TraceStore:
         sql = f"SELECT * FROM traces WHERE {where} ORDER BY started_at DESC LIMIT ?"
         params.append(limit)
         rows = self._conn.execute(sql, params).fetchall()
-        return [self._row_to_trace(r) for r in rows]
+        if not rows:
+            return []
+        trace_ids = [r[1] for r in rows]
+        steps_by_trace: dict[str, list[TraceStep]] = {tid: [] for tid in trace_ids}
+        # Batch-load steps in chunked IN clauses instead of N+1 per-trace queries.
+        for start in range(0, len(trace_ids), 500):
+            batch = trace_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            step_rows = self._conn.execute(
+                f"SELECT * FROM trace_steps WHERE trace_id IN ({placeholders}) "
+                "ORDER BY trace_id, step_index",
+                batch,
+            ).fetchall()
+            for sr in step_rows:
+                steps_by_trace[sr[1]].append(
+                    TraceStep(
+                        step_type=StepType(sr[3]),
+                        timestamp=sr[4],
+                        duration_seconds=sr[5],
+                        input=json.loads(sr[6]),
+                        output=json.loads(sr[7]),
+                        metadata=json.loads(sr[8]),
+                    )
+                )
+        return [
+            self._row_to_trace(r, prefetched_steps=steps_by_trace.get(r[1], []))
+            for r in rows
+        ]
 
     @_db_locked
     def count(self) -> int:
@@ -343,24 +384,32 @@ class TraceStore:
     # -- internal helpers ------------------------------------------------------
 
     @_db_locked
-    def _row_to_trace(self, row: tuple) -> Trace:
+    def _row_to_trace(
+        self,
+        row: tuple,
+        *,
+        prefetched_steps: Optional[List[TraceStep]] = None,
+    ) -> Trace:
         """Convert a traces table row + its steps into a Trace object."""
         trace_id = row[1]
-        step_rows = self._conn.execute(
-            "SELECT * FROM trace_steps WHERE trace_id = ? ORDER BY step_index",
-            (trace_id,),
-        ).fetchall()
-        steps = [
-            TraceStep(
-                step_type=StepType(sr[3]),
-                timestamp=sr[4],
-                duration_seconds=sr[5],
-                input=json.loads(sr[6]),
-                output=json.loads(sr[7]),
-                metadata=json.loads(sr[8]),
-            )
-            for sr in step_rows
-        ]
+        if prefetched_steps is not None:
+            steps = prefetched_steps
+        else:
+            step_rows = self._conn.execute(
+                "SELECT * FROM trace_steps WHERE trace_id = ? ORDER BY step_index",
+                (trace_id,),
+            ).fetchall()
+            steps = [
+                TraceStep(
+                    step_type=StepType(sr[3]),
+                    timestamp=sr[4],
+                    duration_seconds=sr[5],
+                    input=json.loads(sr[6]),
+                    output=json.loads(sr[7]),
+                    metadata=json.loads(sr[8]),
+                )
+                for sr in step_rows
+            ]
         # messages column (index 14) was added after metadata; handle
         # databases created before the column existed.
         messages_raw = row[14] if len(row) > 14 else "[]"

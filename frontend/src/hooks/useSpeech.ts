@@ -1,7 +1,12 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
-import { transcribeAudio, fetchSpeechHealth } from '../lib/api';
+import { transcribeAudio, fetchSpeechHealth, speechRecordingFilename } from '../lib/api';
 
 export type SpeechState = 'idle' | 'recording' | 'transcribing';
+
+export function speechHealthRetryDelay(attempt: number): number {
+  const delays = [1_000, 2_000, 4_000, 8_000, 15_000];
+  return delays[Math.min(Math.max(0, attempt), delays.length - 1)];
+}
 
 export function useSpeech() {
   const [state, setState] = useState<SpeechState>('idle');
@@ -11,11 +16,69 @@ export function useSpeech() {
   const chunksRef = useRef<Blob[]>([]);
   const streamRef = useRef<MediaStream | null>(null);
 
-  // Check if speech backend is available on mount
+  // STT loads after the HTTP server starts. Retry health while it initializes
+  // and after transient failures so an early negative probe cannot disable the
+  // microphone until the next app restart.
   useEffect(() => {
-    fetchSpeechHealth()
-      .then((health) => setAvailable(health.available))
-      .catch(() => setAvailable(false));
+    let disposed = false;
+    let inFlight = false;
+    let attempt = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const checkHealth = async () => {
+      if (disposed || inFlight) return;
+      inFlight = true;
+      let isAvailable = false;
+      try {
+        const health = await fetchSpeechHealth();
+        isAvailable = health.available;
+      } catch {
+        isAvailable = false;
+      } finally {
+        inFlight = false;
+      }
+
+      if (disposed) return;
+      setAvailable(isAvailable);
+      if (isAvailable) {
+        if (retryTimer) clearTimeout(retryTimer);
+        retryTimer = null;
+        return;
+      }
+
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        attempt += 1;
+        void checkHealth();
+      }, speechHealthRetryDelay(attempt));
+    };
+
+    const checkWhenVisible = () => {
+      if (document.visibilityState !== 'hidden') {
+        if (retryTimer) clearTimeout(retryTimer);
+        retryTimer = null;
+        void checkHealth();
+      }
+    };
+
+    void checkHealth();
+    window.addEventListener('focus', checkWhenVisible);
+    document.addEventListener('visibilitychange', checkWhenVisible);
+
+    return () => {
+      disposed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      window.removeEventListener('focus', checkWhenVisible);
+      document.removeEventListener('visibilitychange', checkWhenVisible);
+      try {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+          mediaRecorderRef.current.stop();
+        }
+      } catch {}
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+      mediaRecorderRef.current = null;
+    };
   }, []);
 
   const startRecording = useCallback(async (): Promise<void> => {
@@ -37,10 +100,14 @@ export function useSpeech() {
         if (e.data.size > 0) chunksRef.current.push(e.data);
       };
 
-      recorder.start();
+      // Periodic chunks plus an explicit final flush make the final WebM
+      // container much less likely to be empty/truncated in the desktop WebView.
+      recorder.start(250);
       mediaRecorderRef.current = recorder;
       setState('recording');
     } catch (err) {
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
       setError('Microphone access denied');
       setState('idle');
     }
@@ -65,7 +132,8 @@ export function useSpeech() {
         chunksRef.current = [];
 
         try {
-          const result = await transcribeAudio(blob);
+          const filename = speechRecordingFilename(blob.type);
+          const result = await transcribeAudio(blob, filename);
           setState('idle');
           resolve(result.text);
         } catch (err) {
@@ -76,7 +144,20 @@ export function useSpeech() {
         }
       };
 
-      recorder.stop();
+      try {
+        recorder.requestData();
+      } catch {
+        // Some WebView implementations flush the final chunk as part of stop().
+      }
+      try {
+        recorder.stop();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not stop microphone recording';
+        setState('idle');
+        streamRef.current?.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        reject(new Error(msg));
+      }
     });
   }, []);
 

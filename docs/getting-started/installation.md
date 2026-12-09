@@ -380,7 +380,7 @@ OpenJarvis uses optional extras to keep the base installation lightweight.
 
 | Extra | Install Command | Description |
 |-------|----------------|-------------|
-| `desktop` | `uv sync --extra desktop` | Desktop/API server plus local speech input |
+| `desktop` | `uv sync --extra desktop` | Desktop/API server, local speech input, and Kokoro local speech synthesis |
 | `server` | `uv sync --extra server` | OpenAI-compatible API server (`jarvis serve`) |
 | `dev` | `uv sync --extra dev` | Development and testing tools |
 | `docs` | `uv sync --extra docs` | Documentation build tools |

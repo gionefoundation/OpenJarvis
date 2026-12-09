@@ -8,6 +8,8 @@ use tokio::sync::Mutex;
 
 const OLLAMA_PORT: u16 = 11434;
 const JARVIS_PORT: u16 = 8000;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
 const DESKTOP_UV_SYNC_COMMAND: &str =
     "uv sync --extra desktop --extra inference-cloud --extra inference-google --group desktop-native";
@@ -415,6 +417,8 @@ impl ChildHandle {
 /// `kill_on_drop(true)` before `output()`).
 fn spawn_owned_child(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
     cmd.kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.spawn()
 }
 
@@ -559,19 +563,21 @@ async fn wait_for_url(url: &str, timeout: Duration) -> bool {
 /// base URL; we probe `<host>/v1/models`.
 async fn endpoint_reachable(host: &str, timeout: Duration) -> bool {
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(6))
         .build()
     {
         Ok(c) => c,
         Err(_) => return false,
     };
-    let url = format!("{}/v1/models", host.trim_end_matches('/'));
+    let base = host.trim_end_matches('/');
+    let health_url = format!("{}/api/health", base);
+    let models_url = format!("{}/v1/models", base);
     let deadline = tokio::time::Instant::now() + timeout;
     while tokio::time::Instant::now() < deadline {
-        if client.get(&url).send().await.is_ok() {
+        if client.get(&health_url).send().await.is_ok() || client.get(&models_url).send().await.is_ok() {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
     }
     false
 }
@@ -1209,22 +1215,18 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
             s.phase = "model".into();
             s.detail = format!("Connecting to {}...", host);
         }
-        if host.is_empty() || !endpoint_reachable(&host, Duration::from_secs(15)).await {
+        if host.is_empty() {
             let mut s = status.lock().await;
-            s.error = Some(format!(
-                "Could not reach your custom inference server at {}. \
-                 Start the server (e.g. LM Studio), or choose Change inference source below.",
-                if host.is_empty() {
-                    "(no URL set)"
-                } else {
-                    host.as_str()
-                }
-            ));
+            s.error = Some(
+                "Could not reach your custom inference server at (no URL set). \
+                 Start the server (e.g. LM Studio), or choose Change inference source below."
+                    .into(),
+            );
             return;
         }
-        // Point `jarvis serve` at the user's endpoint by writing the engine
-        // host into ~/.openjarvis/config.toml (the env var alone is shadowed by
-        // the engine's non-empty default host in the Python layer).
+        let reachable = endpoint_reachable(&host, Duration::from_secs(4)).await;
+        // Point `jarvis serve` at the user's endpoint even if remote inference is slow/offline:
+        // Stewpid local fast-path, SOP workflows & computer control work 100% locally.
         if let Some((engine, host)) = &plan.engine_host {
             if let Err(e) = set_engine_host_in_config(engine, host) {
                 let mut s = status.lock().await;
@@ -1236,7 +1238,11 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
             let mut s = status.lock().await;
             s.ollama_ready = true;
             s.model_ready = true;
-            s.detail = "Connected to custom endpoint.".into();
+            s.detail = if reachable {
+                "Connected to custom endpoint.".into()
+            } else {
+                "Inference endpoint slow/offline — starting Stewpid local engine...".into()
+            };
         }
     }
 
@@ -1521,57 +1527,62 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
     // to the user BEFORE the long server-start wait. The status detail
     // message also indicates this can take a couple of minutes on first
     // boot so users don't restart the app thinking it's stuck.
-    {
-        let mut s = status.lock().await;
-        s.detail = "Installing dependencies (uv sync — may take 1-2 min on first boot)...".into();
-    }
-    let mut sync_cmd = tokio::process::Command::new(&uv_bin);
-    sync_cmd
-        .args([
-            "sync",
-            "--extra",
-            "desktop",
-            "--extra",
-            "inference-cloud",
-            "--extra",
-            "inference-google",
-            // openjarvis_rust lives in a uv dependency group (not the published
-            // `desktop` extra) so pip installs from PyPI don't require it (#584).
-            "--group",
-            "desktop-native",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .current_dir(root);
-    // Avoid LD_LIBRARY_PATH leak when running inside an AppImage (#455).
-    prepare_subprocess_for_appimage(&mut sync_cmd);
-    prepare_backend_python(&mut sync_cmd);
-    add_cargo_bin_to_path(&mut sync_cmd);
-    sync_cmd.kill_on_drop(true);
-    let sync_output = sync_cmd.output().await;
-    match sync_output {
-        Ok(out) if !out.status.success() => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let mut s = status.lock().await;
-            s.error = Some(format_uv_sync_failure(root, out.status.code(), &stderr));
-            return;
-        }
-        Err(e) => {
-            let mut s = status.lock().await;
-            s.error = Some(format_uv_sync_spawn_error(root, &uv_bin, &e.to_string()));
-            return;
-        }
-        Ok(_) => {} // success — fall through
-    }
+    #[cfg(windows)]
+    let venv_jarvis = root.join(".venv").join("Scripts").join("jarvis.exe");
+    #[cfg(not(windows))]
+    let venv_jarvis = root.join(".venv").join("bin").join("jarvis");
+    let use_direct_venv = venv_jarvis.is_file();
 
-    {
-        let mut s = status.lock().await;
-        s.detail = "Verifying Rust extension (openjarvis_rust)...".into();
-    }
-    if let Err(err) = verify_openjarvis_rust_extension(root, &uv_bin).await {
-        let mut s = status.lock().await;
-        s.error = Some(err);
-        return;
+    if !use_direct_venv {
+        {
+            let mut s = status.lock().await;
+            s.detail = "Installing dependencies (uv sync — may take 1-2 min on first boot)...".into();
+        }
+        let mut sync_cmd = tokio::process::Command::new(&uv_bin);
+        sync_cmd
+            .args([
+                "sync",
+                "--extra",
+                "desktop",
+                "--extra",
+                "inference-cloud",
+                "--extra",
+                "inference-google",
+                "--group",
+                "desktop-native",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .current_dir(root);
+        prepare_subprocess_for_appimage(&mut sync_cmd);
+        prepare_backend_python(&mut sync_cmd);
+        add_cargo_bin_to_path(&mut sync_cmd);
+        sync_cmd.kill_on_drop(true);
+        let sync_output = sync_cmd.output().await;
+        match sync_output {
+            Ok(out) if !out.status.success() => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let mut s = status.lock().await;
+                s.error = Some(format_uv_sync_failure(root, out.status.code(), &stderr));
+                return;
+            }
+            Err(e) => {
+                let mut s = status.lock().await;
+                s.error = Some(format_uv_sync_spawn_error(root, &uv_bin, &e.to_string()));
+                return;
+            }
+            Ok(_) => {}
+        }
+
+        {
+            let mut s = status.lock().await;
+            s.detail = "Verifying Rust extension (openjarvis_rust)...".into();
+        }
+        if let Err(err) = verify_openjarvis_rust_extension(root, &uv_bin).await {
+            let mut s = status.lock().await;
+            s.error = Some(err);
+            return;
+        }
     }
 
     {
@@ -1579,14 +1590,22 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
         s.detail = format!("Starting API server from {}...", root.display());
     }
 
-    let mut cmd = tokio::process::Command::new(&uv_bin);
-    let mut serve_argv: Vec<String> = vec![
-        "run".into(),
-        "jarvis".into(),
-        "serve".into(),
-        "--port".into(),
-        JARVIS_PORT.to_string(),
-    ];
+    let mut cmd = if use_direct_venv {
+        tokio::process::Command::new(&venv_jarvis)
+    } else {
+        tokio::process::Command::new(&uv_bin)
+    };
+    let mut serve_argv: Vec<String> = if use_direct_venv {
+        vec!["serve".into(), "--port".into(), JARVIS_PORT.to_string()]
+    } else {
+        vec![
+            "run".into(),
+            "jarvis".into(),
+            "serve".into(),
+            "--port".into(),
+            JARVIS_PORT.to_string(),
+        ]
+    };
     serve_argv.extend(plan.serve_args.iter().cloned());
     // If the Ollama pull fell back to a different tag than planned, serve the
     // tag that is actually present. boot_plan always emits `--model` followed
@@ -2009,6 +2028,8 @@ async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
     // stall the child mid-startup, #309), and poll /health for readiness.
     cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch jarvis serve: {}", e))?;
@@ -3511,6 +3532,12 @@ mod tests {
     use std::path::Path;
     use std::sync::Mutex as StdMutex;
 
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    }
+
     #[test]
     fn atlas_cloud_key_is_loaded_with_managed_desktop_keys() {
         assert!(managed_cloud_key_names().contains(&"ATLASCLOUD_API_KEY".to_string()));
@@ -4290,6 +4317,11 @@ mod tests {
             return;
         };
         let completed = std::env::var_os("OPENJARVIS_OWNED_CHILD_COMPLETED").unwrap();
+        #[cfg(windows)]
+        if let Some(console_state) = std::env::var_os("OPENJARVIS_OWNED_CHILD_CONSOLE") {
+            let has_console = !unsafe { GetConsoleWindow() }.is_null();
+            std::fs::write(console_state, if has_console { "attached" } else { "none" }).unwrap();
+        }
         std::fs::write(started, "started").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(500));
         std::fs::write(completed, "completed").unwrap();
@@ -4308,10 +4340,14 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let started = root.join("started");
         let completed = root.join("completed");
+        #[cfg(windows)]
+        let console = root.join("console");
 
         let (spawned_tx, spawned_rx) = tokio::sync::oneshot::channel();
         let started_for_child = started.clone();
         let completed_for_child = completed.clone();
+        #[cfg(windows)]
+        let console_for_child = console.clone();
         let task = tokio::spawn(async move {
             let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
             cmd.args([
@@ -4323,6 +4359,8 @@ mod tests {
             .env("OPENJARVIS_OWNED_CHILD_COMPLETED", completed_for_child)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            cmd.env("OPENJARVIS_OWNED_CHILD_CONSOLE", console_for_child);
             let child = spawn_owned_child(&mut cmd).unwrap();
             spawned_tx.send(()).unwrap();
             let _unregistered_child = child;
@@ -4331,12 +4369,22 @@ mod tests {
         spawned_rx.await.unwrap();
 
         for _ in 0..100 {
-            if started.exists() {
+            #[cfg(windows)]
+            let child_ready = console.exists();
+            #[cfg(not(windows))]
+            let child_ready = true;
+            if started.exists() && child_ready {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(started.exists(), "helper process did not start");
+        #[cfg(windows)]
+        assert_eq!(
+            std::fs::read_to_string(console).unwrap(),
+            "none",
+            "desktop-owned console helpers must not create a closable console window"
+        );
 
         task.abort();
         let _ = task.await;

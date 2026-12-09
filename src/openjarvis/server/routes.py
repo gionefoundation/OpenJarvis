@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 import uuid
 import weakref
 from dataclasses import replace
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.types import Message, Role, ToolCall
+from openjarvis.engine._base import EngineConnectionError
 from openjarvis.server.model_capabilities import is_embed_only_model
 from openjarvis.server.models import (
     ChatCompletionChunk,
@@ -31,6 +34,39 @@ from openjarvis.server.models import (
 )
 
 router = APIRouter()
+
+
+def _chat_error_message(exc: Exception) -> str:
+    """Return a concise, actionable chat error without hiding provider failures."""
+    if isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)):
+        return "The model provider timed out. Try again or select Auto."
+    if isinstance(exc, EngineConnectionError):
+        detail = str(exc).strip()
+        return f"The model provider could not complete this request: {detail[:240]}"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"The model provider returned HTTP {exc.response.status_code}. Try Auto or another available model."
+    if isinstance(exc, httpx.TransportError):
+        return "The model provider is temporarily unreachable. Try again or select Auto."
+    if isinstance(exc, ValueError) and "not found in any engine" in str(exc).lower():
+        return "The selected model is unavailable. Select Auto or choose another available model."
+    return "Chat failed unexpectedly. Try again or select Auto."
+
+
+def _agent_model_candidates(model: str, guard) -> list[str]:
+    """Return ordered candidate models with fast/healthy routing for Auto and combo routes."""
+    requested = (model or "").strip()
+    normalized = requested.lower()
+    if normalized in {"", "auto", "auto/best", "auto/best-chat", "auto/fast", "coding combo"}:
+        chain = [c for c in guard.select_candidate_chain(requested or "auto") if c]
+        if chain:
+            return chain
+    candidates = [requested] if requested else []
+    if normalized.startswith("auto/"):
+        for candidate in guard.select_candidate_chain(requested):
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+                break
+    return candidates or ["fast-completion"]
 
 
 def _to_messages(chat_messages) -> list[Message]:
@@ -161,11 +197,118 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
     engine = request.app.state.engine
     agent = getattr(request.app.state, "agent", None)
     model = request_body.model
+
+    # Stewpid predictive intent classification + verified fast paths + OmniRoute guard
+    _last_user_text = ""
+    _has_images = False
+    for _msg in reversed(request_body.messages or []):
+        if getattr(_msg, "role", None) == "user":
+            _raw_c = getattr(_msg, "content", "")
+            if isinstance(_raw_c, str):
+                _last_user_text = _raw_c
+            elif isinstance(_raw_c, list):
+                _text_parts = []
+                for p in _raw_c:
+                    if isinstance(p, dict):
+                        if p.get("type") in {"image_url", "image"}:
+                            _has_images = True
+                        elif isinstance(p.get("text"), str):
+                            _text_parts.append(p["text"])
+                _last_user_text = " ".join(_text_parts).strip()
+            break
+    if not _has_images:
+        for _m in request_body.messages or []:
+            _rc = getattr(_m, "content", "")
+            if isinstance(_rc, list) and any(isinstance(p, dict) and p.get("type") in {"image_url", "image"} for p in _rc):
+                _has_images = True
+                break
+
+    _prediction = None
+    _allowed_tool_names = None
+    _device_id = request.headers.get("X-Stewpid-Device", "local")
+    _request_id = request.headers.get("X-Request-Id") or f"req-{uuid.uuid4().hex[:10]}"
+
+    if _last_user_text and not request_body.tools and not _has_images:
+        try:
+            from openjarvis.learning.routing.intent import (
+                PredictiveIntentClassifier,
+                select_omniroute_model,
+            )
+            from openjarvis.server.fast_path import try_execute_fast_path
+            from openjarvis.traces.token_audit import filter_tool_names_for_intent
+
+            _prediction = PredictiveIntentClassifier().classify(
+                _last_user_text, requested_model=model
+            )
+
+            # Wait briefly for background MCP discovery ONLY when intent needs MCP tools
+            _needs_mcp = (
+                _prediction.route_mode == "deterministic_fast_path"
+                or _prediction.route_mode == "agent_tools"
+            )
+            if _needs_mcp:
+                _mcp_ready = getattr(request.app.state, "mcp_ready", None)
+                if _mcp_ready is not None and not _mcp_ready.is_set():
+                    await asyncio.to_thread(_mcp_ready.wait, 8.0)
+
+            _fast_resp = await try_execute_fast_path(
+                prediction=_prediction,
+                user_text=_last_user_text,
+                agent=agent,
+                stream=bool(request_body.stream),
+                requested_model=model,
+                request=request,
+                session_id=getattr(request_body, "session_id", None)
+                or request.headers.get("X-Session-Id"),
+            )
+            if _fast_resp is not None:
+                return _fast_resp
+
+            model = select_omniroute_model(_prediction, model)
+            if agent is not None and getattr(agent, "_tools", None):
+                _allowed_tool_names = filter_tool_names_for_intent(
+                    _prediction.intent,
+                    _prediction.route_mode,
+                    getattr(agent, "_tools", []),
+                )
+        except Exception:
+            logger.debug("Fast path/predictive router skipped on error", exc_info=True)
+
+    # Strictly route image/multimodal requests ONLY to vision-capable models,
+    # and map auto/combo aliases (including auto/best-chat) to healthy curated chains.
+    try:
+        from openjarvis.server.omniroute_guard import get_omniroute_guard
+
+        _guard = get_omniroute_guard()
+        _req_lower = (model or "").strip().lower()
+        if _has_images:
+            model = _guard.select_candidate_chain(model, has_images=True)[0]
+        elif _req_lower in {"", "auto", "auto/best", "auto/best-chat", "auto/fast", "coding combo"}:
+            if _prediction is not None and _prediction.route_mode == "coding_llm":
+                model = _guard.select_candidate_chain("coding", has_images=False)[0]
+            elif _prediction is not None and _prediction.route_mode == "reasoning_llm":
+                model = _guard.select_candidate_chain("reasoning", has_images=False)[0]
+            else:
+                model = _guard.select_candidate_chain("auto", has_images=False)[0]
+    except Exception:
+        pass
+
     use_server_agent = (
         agent is not None
         and not request_body.tools
+        and not _has_images
         and (not request_body.stream or bool(getattr(agent, "_tools", None)))
     )
+    # When running the real desktop/server agent on a pure text/coding/QA prompt,
+    # stream live tokens directly so parallel EdgeTTS dictation starts immediately.
+    if (
+        use_server_agent
+        and request_body.stream
+        and getattr(agent, "_is_real_server_agent", False) is True
+        and _prediction is not None
+        and _prediction.route_mode in {"fast_llm", "coding_llm", "reasoning_llm"}
+    ):
+        use_server_agent = False
 
     # Inject memory context into messages before dispatching
     config = getattr(request.app.state, "config", None)
@@ -179,13 +322,21 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
             from openjarvis.tools.storage.context import ContextConfig, inject_context
 
             memory_service = getattr(request.app.state, "memory_service", None)
-            facts = memory_service.list_facts() if memory_service is not None else []
+            facts = (
+                await asyncio.to_thread(memory_service.list_facts)
+                if memory_service is not None
+                else []
+            )
 
             # Extract query from the last user message
             query_text = ""
             for m in reversed(request_body.messages):
                 if m.role == "user" and m.content:
-                    query_text = m.content
+                    query_text = (
+                        m.content
+                        if isinstance(m.content, str)
+                        else _last_user_text
+                    )
                     break
 
             if query_text:
@@ -243,11 +394,12 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
 
     # Run complexity analysis on the last user message
     complexity_info = None
-    query_text_for_complexity = ""
-    for m in reversed(request_body.messages):
-        if m.role == "user" and m.content:
-            query_text_for_complexity = m.content
-            break
+    query_text_for_complexity = _last_user_text
+    if not query_text_for_complexity:
+        for m in reversed(request_body.messages):
+            if m.role == "user" and isinstance(m.content, str) and m.content:
+                query_text_for_complexity = m.content
+                break
     if query_text_for_complexity:
         try:
             from openjarvis.learning.routing.complexity import (
@@ -306,6 +458,9 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
                 trace_store=getattr(request.app.state, "trace_store", None),
                 bus=getattr(request.app.state, "bus", None),
                 memory_service=getattr(request.app.state, "memory_service", None),
+                allowed_tool_names=_allowed_tool_names,
+                request_id=_request_id,
+                device_id=_device_id,
             )
         return await _handle_stream(
             engine,
@@ -338,27 +493,52 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
     # ``engine.generate()``) both make blocking upstream calls; run them in a
     # worker thread so a slow/wedged non-streaming request can't stall the
     # event loop and every other concurrent request with it.
-    if use_server_agent:
-        response = await asyncio.to_thread(
-            _handle_agent,
-            agent,
-            model,
-            request_body,
-            complexity_info,
-            trace_store=getattr(request.app.state, "trace_store", None),
-            bus=getattr(request.app.state, "bus", None),
+    try:
+        if use_server_agent:
+            response = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _handle_agent,
+                    agent,
+                    model,
+                    request_body,
+                    complexity_info,
+                    trace_store=getattr(request.app.state, "trace_store", None),
+                    bus=getattr(request.app.state, "bus", None),
+                    allowed_tool_names=_allowed_tool_names,
+                    request_id=_request_id,
+                    device_id=_device_id,
+                ),
+                timeout=90.0,  # Hard cap: prevent wedged OmniRoute from blocking indefinitely
+            )
+        else:
+            bus = getattr(request.app.state, "bus", None)
+            response = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _handle_direct,
+                    engine,
+                    model,
+                    request_body,
+                    bus=bus,
+                    complexity_info=complexity_info,
+                    app_config=config,
+                ),
+                timeout=90.0,
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logging.getLogger("openjarvis.server").exception(
+            "Chat completion failed for model %s", model
         )
-    else:
-        bus = getattr(request.app.state, "bus", None)
-        response = await asyncio.to_thread(
-            _handle_direct,
-            engine,
-            model,
-            request_body,
-            bus=bus,
-            complexity_info=complexity_info,
-            app_config=config,
-        )
+        if isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)):
+            status_code = 504
+        elif isinstance(exc, (EngineConnectionError, httpx.HTTPError)):
+            status_code = 502
+        elif isinstance(exc, ValueError) and "not found in any engine" in str(exc).lower():
+            status_code = 404
+        else:
+            status_code = 500
+        raise HTTPException(status_code=status_code, detail=_chat_error_message(exc)) from exc
 
     # Hand the completed exchange to the background memory service.
     _remember_exchange(
@@ -497,6 +677,8 @@ def _uses_direct_cloud_router(engine: Any, model: str) -> bool:
     """Whether *model* should bypass the configured engine for direct cloud."""
     from openjarvis.server.cloud_router import get_provider, is_cloud_model
 
+    if model.startswith(("codex/", "agy/", "ddgw/", "kiro/", "github/", "gemini/", "auto/")):
+        return False
     if not is_cloud_model(model):
         return False
     engine_key = _engine_key_for_model(engine, model)
@@ -583,10 +765,16 @@ def _handle_direct(
         )
     content = result.get("content", "")
     usage = result.get("usage", {})
+    tool_calls = result.get("tool_calls")
+
+    if not (content or "").strip() and not tool_calls:
+        raise HTTPException(
+            status_code=502,
+            detail="The model provider returned an empty response. Retry or select Auto.",
+        )
 
     choice_msg = ChoiceMessage(role="assistant", content=content)
     # Include tool calls if present
-    tool_calls = result.get("tool_calls")
     if tool_calls:
         choice_msg.tool_calls = [
             {
@@ -654,6 +842,9 @@ def _handle_agent(
     *,
     trace_store=None,
     bus=None,
+    allowed_tool_names: set[str] | None = None,
+    request_id: str = "",
+    device_id: str = "local",
 ) -> ChatCompletionResponse:
     """Run through agent.
 
@@ -665,9 +856,24 @@ def _handle_agent(
     (``check_readiness``, min 20 traces) could never open.
     """
     from openjarvis.agents._stubs import AgentContext
+    from openjarvis.server.omniroute_guard import get_omniroute_guard
+
+    guard = get_omniroute_guard()
+    rid = guard.register_request(request_id or None, device_id=device_id, model=model)
+    slot_acquired = guard.acquire_slot(device_id=device_id, timeout=15.0)
+    if not slot_acquired:
+        guard.finish_request(rid)
+        raise HTTPException(
+            status_code=503,
+            detail="Stewpid is busy with concurrent requests; please retry shortly.",
+        )
 
     # Build context from prior messages
     ctx = AgentContext()
+    if allowed_tool_names is not None:
+        ctx.metadata["allowed_tool_names"] = allowed_tool_names
+    ctx.metadata["request_id"] = rid
+    ctx.metadata["cancel_check"] = lambda: guard.is_cancelled(rid)
     if len(req.messages) > 1:
         prior = _to_messages(req.messages[:-1])
         for m in prior:
@@ -680,26 +886,67 @@ def _handle_agent(
     # Locked for the full override-run-restore cycle (#759): only the
     # override/restore lines racing wouldn't be enough, since agent.run()
     # itself reads self._model throughout the call.
-    with _get_agent_model_lock(agent):
-        original_model = agent._model
-        if model:
-            agent._model = model
-        try:
-            if trace_store is not None:
-                from openjarvis.traces.collector import TraceCollector
+    import time as _t
 
-                collector = TraceCollector(agent, store=trace_store, bus=bus)
-                result = collector.run(input_text, context=ctx)
-            else:
-                result = agent.run(input_text, context=ctx)
-        finally:
-            agent._model = original_model
+    t_start = _t.perf_counter()
+    # Hard timeout: prevent wedged OmniRoute requests from hanging the slot forever.
+    # 90s is generous for complex agent tasks; trivial chat should complete in <15s.
+    _AGENT_HARD_TIMEOUT_S = 90.0
+    try:
+        with _get_agent_model_lock(agent):
+            original_model = agent._model
+            candidates = _agent_model_candidates(model or original_model, guard)
+            try:
+                last_error = None
+                for candidate in candidates:
+                    agent._model = candidate
+                    try:
+                        if trace_store is not None:
+                            from openjarvis.traces.collector import TraceCollector
+
+                            collector = TraceCollector(agent, store=trace_store, bus=bus)
+                            result = collector.run(input_text, context=ctx)
+                        else:
+                            result = agent.run(input_text, context=ctx)
+                    except (EngineConnectionError, httpx.HTTPError, TimeoutError) as exc:
+                        last_error = exc
+                        guard.record_failure(candidate, str(exc))
+                        if candidate == candidates[-1]:
+                            raise
+                        logging.getLogger("openjarvis.server").warning(
+                            "Model route %s failed; trying one configured fallback",
+                            candidate,
+                        )
+                    else:
+                        model = candidate
+                        break
+                else:
+                    if last_error is not None:
+                        raise last_error
+                    raise EngineConnectionError("No model route was available")
+            finally:
+                agent._model = original_model
+        if result.metadata.get("cancelled"):
+            raise asyncio.CancelledError
+        guard.record_success(model, (_t.perf_counter() - t_start) * 1000.0)
+    except Exception as exc:
+        guard.record_failure(model, str(exc))
+        raise
+    finally:
+        guard.release_slot()
+        guard.finish_request(rid)
 
     usage = UsageInfo(
         prompt_tokens=result.metadata.get("prompt_tokens", 0),
         completion_tokens=result.metadata.get("completion_tokens", 0),
         total_tokens=result.metadata.get("total_tokens", 0),
     )
+
+    if not (result.content or "").strip():
+        raise HTTPException(
+            status_code=502,
+            detail="The model provider returned an empty response. Retry or select Auto.",
+        )
 
     # Include audio metadata if the agent produced audio (e.g. morning digest)
     audio_meta = None
@@ -738,6 +985,9 @@ async def _handle_agent_stream(
     trace_store=None,
     bus=None,
     memory_service=None,
+    allowed_tool_names: set[str] | None = None,
+    request_id: str = "",
+    device_id: str = "local",
 ):
     """Run the configured agent and return its result as an SSE response.
 
@@ -766,28 +1016,41 @@ async def _handle_agent_stream(
         yield f"data: {first_chunk.model_dump_json()}\n\n"
 
         try:
-            response = await asyncio.to_thread(
-                _handle_agent,
-                agent,
-                model,
-                req,
-                complexity_info,
-                trace_store=trace_store,
-                bus=bus,
+            response = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _handle_agent,
+                    agent,
+                    model,
+                    req,
+                    complexity_info,
+                    trace_store=trace_store,
+                    bus=bus,
+                    allowed_tool_names=allowed_tool_names,
+                    request_id=request_id,
+                    device_id=device_id,
+                ),
+                timeout=90.0,  # Hard cap: prevent wedged OmniRoute from blocking indefinitely
             )
+        except asyncio.CancelledError:
+            from openjarvis.server.omniroute_guard import get_omniroute_guard
+
+            get_omniroute_guard().cancel_request(request_id)
+            raise
         except Exception as exc:
             logging.getLogger("openjarvis.server").error(
                 "Agent stream error: %s",
                 exc,
                 exc_info=True,
             )
+            # Provide a human-readable message for common failure modes
+            error_msg = _chat_error_message(exc)
             error_chunk = ChatCompletionChunk(
                 id=chunk_id,
                 model=model,
                 choices=[
                     StreamChoice(
                         delta=DeltaMessage(
-                            content=f"Sorry, an error occurred: {exc}",
+                            content=error_msg,
                         ),
                         finish_reason="stop",
                     )
@@ -798,13 +1061,45 @@ async def _handle_agent_stream(
             return
 
         content = _response_content(response)
-        if content:
-            content_chunk = ChatCompletionChunk(
+        if not content.strip():
+            error_chunk = ChatCompletionChunk(
                 id=chunk_id,
                 model=model,
-                choices=[StreamChoice(delta=DeltaMessage(content=content))],
+                choices=[
+                    StreamChoice(
+                        delta=DeltaMessage(
+                            content="The model provider returned an empty response. Retry or select Auto.",
+                        ),
+                        finish_reason="error",
+                    )
+                ],
             )
-            yield f"data: {content_chunk.model_dump_json()}\n\n"
+            yield f"data: {error_chunk.model_dump_json()}\n\n"
+            yield "data: [DONE]\n\n"
+            return
+        if content:
+            # Stream progressive word deltas at a natural reading/dictation pace
+            # so parallel TTS starts speaking while text is still printing.
+            tokens = re.findall(r"\S+\s*", content)
+            step = max(2, len(tokens) // 45) if len(tokens) > 90 else 2
+            delay = min(0.08, 3.6 / max(1, (len(tokens) + step - 1) // step))
+            if len(tokens) > step:
+                for i in range(0, len(tokens), step):
+                    piece = "".join(tokens[i : i + step])
+                    content_chunk = ChatCompletionChunk(
+                        id=chunk_id,
+                        model=model,
+                        choices=[StreamChoice(delta=DeltaMessage(content=piece))],
+                    )
+                    yield f"data: {content_chunk.model_dump_json()}\n\n"
+                    await asyncio.sleep(delay)
+            else:
+                content_chunk = ChatCompletionChunk(
+                    id=chunk_id,
+                    model=model,
+                    choices=[StreamChoice(delta=DeltaMessage(content=content))],
+                )
+                yield f"data: {content_chunk.model_dump_json()}\n\n"
 
         import json as _json
 
@@ -933,7 +1228,7 @@ async def _handle_stream_tools(
                 choices=[
                     StreamChoice(
                         delta=DeltaMessage(
-                            content=f"\n\nError during generation: {exc}",
+                            content=f"\n\n{_chat_error_message(exc)}",
                         ),
                         finish_reason="stop",
                     )
@@ -1111,6 +1406,23 @@ async def _handle_stream(
             yield "data: [DONE]\n\n"
             return
 
+        if not full_content.strip():
+            error_chunk = ChatCompletionChunk(
+                id=chunk_id,
+                model=model,
+                choices=[
+                    StreamChoice(
+                        delta=DeltaMessage(
+                            content="The model provider returned an empty response. Retry or select Auto.",
+                        ),
+                        finish_reason="error",
+                    )
+                ],
+            )
+            yield f"data: {error_chunk.model_dump_json()}\n\n"
+            yield "data: [DONE]\n\n"
+            return
+
         # Record a trace for the completed stream (best-effort; never breaks
         # the response). Mirrors the agent path so streamed chats also
         # populate traces.db.
@@ -1224,6 +1536,27 @@ async def list_models(request: Request) -> ModelListResponse:
     )
 
 
+def _find_ollama_engine(engine: Any) -> Any:
+    """Unwrap decorator/MultiEngine layers to find a configured Ollama engine."""
+    seen: set[int] = set()
+    cur = engine
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if getattr(cur, "engine_id", "") == "ollama":
+            return cur
+        inner = getattr(cur, "_inner", None)
+        if inner is not None:
+            cur = inner
+            continue
+        engines_list = getattr(cur, "_engines", None)
+        if isinstance(engines_list, list):
+            for k, eng in engines_list:
+                if k == "ollama" or getattr(eng, "engine_id", "") == "ollama":
+                    return _find_ollama_engine(eng)
+        break
+    return None
+
+
 @router.post("/v1/models/pull")
 async def pull_model(request: Request):
     """Pull / download a model from the Ollama registry."""
@@ -1232,10 +1565,10 @@ async def pull_model(request: Request):
     if not model_name:
         raise HTTPException(status_code=400, detail="'model' field is required")
 
-    engine = request.app.state.engine
+    ollama_engine = _find_ollama_engine(request.app.state.engine)
     engine_name = getattr(request.app.state, "engine_name", "")
     # Only Ollama supports pulling
-    if engine_name != "ollama" and getattr(engine, "engine_id", "") != "ollama":
+    if ollama_engine is None and engine_name != "ollama":
         raise HTTPException(
             status_code=501,
             detail="Model pulling is only supported with the Ollama engine",
@@ -1243,7 +1576,8 @@ async def pull_model(request: Request):
 
     import httpx as _httpx
 
-    host = getattr(engine, "_host", "http://localhost:11434")
+    target_engine = ollama_engine or request.app.state.engine
+    host = getattr(target_engine, "_host", "http://localhost:11434")
     try:
         async with _httpx.AsyncClient(base_url=host, timeout=600.0) as client:
             resp = await client.post(
@@ -1265,14 +1599,15 @@ async def pull_model(request: Request):
 @router.delete("/v1/models/{model_name:path}")
 async def delete_model(model_name: str, request: Request):
     """Delete a model from Ollama."""
-    engine = request.app.state.engine
+    ollama_engine = _find_ollama_engine(request.app.state.engine)
     engine_name = getattr(request.app.state, "engine_name", "")
-    if engine_name != "ollama" and getattr(engine, "engine_id", "") != "ollama":
+    if ollama_engine is None and engine_name != "ollama":
         raise HTTPException(status_code=501, detail="Only supported with Ollama engine")
 
     import httpx as _httpx
 
-    host = getattr(engine, "_host", "http://localhost:11434")
+    target_engine = ollama_engine or request.app.state.engine
+    host = getattr(target_engine, "_host", "http://localhost:11434")
     try:
         async with _httpx.AsyncClient(base_url=host, timeout=30.0) as client:
             resp = await client.request(
@@ -1350,16 +1685,42 @@ async def reload_cloud_engine(request: Request):
     except Exception as exc:
         return {"status": "error", "message": str(exc)}
 
-    # Locate the innermost engine, working through InstrumentedEngine layers.
+    # Locate the innermost engine, working through Guardrails/Instrumented layers.
     outer = request.app.state.engine
-    inner = getattr(outer, "_inner", outer)
+    inner = outer
+    while hasattr(inner, "_inner"):
+        inner = inner._inner
+
+    app_cfg = getattr(request.app.state, "config", None)
+    if app_cfg is not None and getattr(getattr(app_cfg, "security", None), "enabled", False):
+        try:
+            from openjarvis.security.setup import setup_security
+
+            sec = setup_security(app_cfg)
+            if sec.guardrails is not None:
+                from openjarvis.security.guardrails import GuardrailsEngine
+
+                cloud = GuardrailsEngine(
+                    cloud,
+                    sec.guardrails,
+                    bus=getattr(request.app.state, "bus", None),
+                )
+        except Exception:
+            logger.debug("Security wrapping on cloud reload skipped", exc_info=True)
 
     if isinstance(inner, MultiEngine):
-        # Replace or insert the cloud entry in the existing MultiEngine.
+        old_cloud = [e for k, e in inner._engines if k == "cloud"]
         new_engines = [(k, e) for k, e in inner._engines if k != "cloud"]
         new_engines.append(("cloud", cloud))
         inner._engines = new_engines
         inner._refresh_map()
+        for old_eng in old_cloud:
+            close_fn = getattr(old_eng, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
     else:
         # Wrap the existing engine (which may be security-wrapped) with a new
         # MultiEngine that includes the cloud engine.
@@ -1472,7 +1833,7 @@ async def server_info(request: Request):
 async def health(request: Request):
     """Health check endpoint."""
     engine = request.app.state.engine
-    healthy = engine.health()
+    healthy = await asyncio.to_thread(engine.health)
     if not healthy:
         raise HTTPException(status_code=503, detail="Engine unhealthy")
     return {"status": "ok"}
@@ -1550,6 +1911,28 @@ async def security_scan():
             }
             for r in results
         ],
+    }
+
+
+@router.post("/v1/chat/cancel")
+async def cancel_chat(request: Request):
+    """Best-effort cancellation for an in-flight chat request."""
+    from openjarvis.server.omniroute_guard import get_omniroute_guard
+
+    body = await request.json()
+    rid = str(body.get("request_id", "")).strip()
+    found = get_omniroute_guard().cancel_request(rid) if rid else False
+    return {"status": "ok", "request_id": rid, "cancelled": found}
+
+
+@router.get("/v1/routing/status")
+async def routing_status():
+    """Return OmniRoute concurrency, circuit-breaker, and routing mode health."""
+    from openjarvis.server.omniroute_guard import CURATED_ROUTING_MODES, get_omniroute_guard
+
+    return {
+        "modes": CURATED_ROUTING_MODES,
+        "guard": get_omniroute_guard().status_snapshot(),
     }
 
 

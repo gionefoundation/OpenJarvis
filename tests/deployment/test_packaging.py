@@ -55,6 +55,11 @@ def test_security_patch_python_floor_and_intel_mac_speech_wheels() -> None:
     assert constraint in extras["speech"]
 
 
+def test_desktop_extra_includes_local_kokoro_tts() -> None:
+    desktop = _pyproject()["project"]["optional-dependencies"]["desktop"]
+    assert any(dep.startswith("kokoro>=") for dep in desktop)
+
+
 def test_openjarvis_rust_lives_in_uv_dependency_group() -> None:
     group = _pyproject()["dependency-groups"]["desktop-native"]
     assert any("openjarvis-rust" in dep for dep in group)

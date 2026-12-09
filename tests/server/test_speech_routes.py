@@ -60,6 +60,23 @@ def test_transcribe_endpoint(client, mock_speech_backend):
     assert data["duration_seconds"] == 1.5
 
 
+def test_transcribe_uses_configured_language_when_not_overridden(
+    app_with_speech, mock_speech_backend
+):
+    app_with_speech.state.config = SimpleNamespace(
+        speech=SimpleNamespace(language="hi")
+    )
+    client = TestClient(app_with_speech)
+
+    response = client.post(
+        "/v1/speech/transcribe",
+        files={"file": ("test.webm", b"fake audio data", "audio/webm")},
+    )
+
+    assert response.status_code == 200
+    assert mock_speech_backend.transcribe.call_args.kwargs["language"] == "hi"
+
+
 def test_transcribe_endpoint_offloads_backend_work(client, mock_speech_backend):
     expected = TranscriptionResult(
         text="Offloaded",
@@ -102,6 +119,34 @@ def test_transcribe_endpoint_surfaces_backend_error(client, mock_speech_backend)
 def test_transcribe_no_file(client):
     response = client.post("/v1/speech/transcribe")
     assert response.status_code == 400 or response.status_code == 422
+
+
+def test_transcribe_rejects_empty_audio_before_backend(client, mock_speech_backend):
+    response = client.post(
+        "/v1/speech/transcribe",
+        files={"file": ("recording.webm", b"", "audio/webm")},
+    )
+
+    assert response.status_code == 422
+    assert "No microphone audio was captured" in response.json()["detail"]
+    mock_speech_backend.transcribe.assert_not_called()
+
+
+def test_transcribe_maps_decoder_eof_to_retryable_client_error(
+    client, mock_speech_backend
+):
+    mock_speech_backend.transcribe.side_effect = RuntimeError(
+        "[Errno 541478725] End of file: 'C:/Users/Example/AppData/Local/Temp/audio.webm'"
+    )
+
+    response = client.post(
+        "/v1/speech/transcribe",
+        files={"file": ("recording.webm", b"partial webm", "audio/webm")},
+    )
+
+    assert response.status_code == 422
+    assert "record again" in response.json()["detail"].lower()
+    assert "AppData" not in response.json()["detail"]
 
 
 def test_health_endpoint(client):
@@ -195,7 +240,14 @@ def _unresolved_tts_app():
 
 
 def test_synthesize_returns_wav(mock_tts_backend):
-    client = _tts_app(mock_tts_backend)
+    client = _tts_app(
+        mock_tts_backend,
+        config=SimpleNamespace(
+            speech=SimpleNamespace(
+                tts_backend="openai_tts", voice_id="onyx", voice_speed=1.0
+            )
+        ),
+    )
 
     response = client.post("/v1/speech/synthesize", json={"text": "Hallo Welt"})
 
@@ -257,7 +309,32 @@ def test_synthesize_surfaces_backend_failure(mock_tts_backend):
     response = client.post("/v1/speech/synthesize", json={"text": "Hallo"})
 
     assert response.status_code == 500
-    assert response.json()["detail"] == "Speech synthesis failed"
+    assert response.json()["detail"] == "Speech synthesis failed (mock_tts: RuntimeError)"
+
+
+def test_synthesize_falls_back_after_backend_failure(mock_tts_backend):
+    from openjarvis.speech.tts import TTSResult
+
+    mock_tts_backend.backend_id = "openai_tts"
+    mock_tts_backend.synthesize.side_effect = RuntimeError("provider unavailable")
+    fallback = MagicMock()
+    fallback.backend_id = "kokoro"
+    fallback.synthesize.return_value = TTSResult(
+        audio=b"RIFFfallback",
+        format="wav",
+        voice_id="bm_george",
+        sample_rate=24000,
+    )
+    client = _tts_app(mock_tts_backend)
+
+    with patch(
+        "openjarvis.speech._tts_discovery.get_tts_backend",
+        return_value=fallback,
+    ):
+        response = client.post("/v1/speech/synthesize", json={"text": "Hallo"})
+
+    assert response.status_code == 200
+    assert response.content == b"RIFFfallback"
 
 
 def test_synthesize_offloads_backend_work(mock_tts_backend):

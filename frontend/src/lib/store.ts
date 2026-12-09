@@ -52,10 +52,36 @@ function generateId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
+let memStore: ConversationStore | null = null;
+let memRaw: string | null = null;
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function flushConversationsStore(): void {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (!memStore) return;
+  try {
+    const serialized = JSON.stringify(memStore);
+    localStorage.setItem(CONVERSATIONS_KEY, serialized);
+    memRaw = serialized;
+  } catch {
+    // Ignore storage quota errors during streaming/persistence.
+  }
+}
+
 function loadConversations(): ConversationStore {
   try {
     const raw = localStorage.getItem(CONVERSATIONS_KEY);
-    if (!raw) return { version: 1, conversations: {}, activeId: null };
+    if (memStore !== null && raw === memRaw) {
+      return memStore;
+    }
+    if (!raw) {
+      memStore = { version: 1, conversations: {}, activeId: null };
+      memRaw = raw;
+      return memStore;
+    }
     const parsed = JSON.parse(raw);
     if (parsed.version === 1) {
       let repaired = false;
@@ -70,25 +96,33 @@ function loadConversations(): ConversationStore {
           }
         }
       }
+      memStore = parsed;
+      memRaw = raw;
       if (repaired) {
-        try {
-          localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(parsed));
-        } catch {
-          // Keep the repaired conversations usable in memory when storage is
-          // read-only or full. A failed best-effort writeback must not make
-          // otherwise readable conversation history disappear from the UI.
-        }
+        flushConversationsStore();
       }
       return parsed;
     }
-    return { version: 1, conversations: {}, activeId: null };
+    memStore = { version: 1, conversations: {}, activeId: null };
+    memRaw = raw;
+    return memStore;
   } catch {
     return { version: 1, conversations: {}, activeId: null };
   }
 }
 
-function saveConversations(store: ConversationStore): void {
-  localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(store));
+function saveConversations(store: ConversationStore, defer = false): void {
+  memStore = store;
+  if (defer) {
+    if (!persistTimer) {
+      persistTimer = setTimeout(() => {
+        persistTimer = null;
+        flushConversationsStore();
+      }, 600);
+    }
+    return;
+  }
+  flushConversationsStore();
 }
 
 export type ThemeMode = 'light' | 'dark' | 'system';
@@ -137,7 +171,11 @@ function loadSettings(): Settings {
 }
 
 function saveSettings(settings: Settings): void {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage quota errors when persisting settings.
+  }
 }
 
 // ── Store ─────────────────────────────────────────────────────────────
@@ -463,7 +501,9 @@ export const useAppStore = create<AppState>((set, get) => {
         if (researchTraces) lastMsg.researchTraces = researchTraces;
         if (researchSources) lastMsg.researchSources = researchSources;
         conv.updatedAt = Date.now();
-        saveConversations(store);
+        // Defer storage flush during 80ms streaming updates; flush immediately once final metadata arrives.
+        const isFinal = Boolean(usage || telemetry);
+        saveConversations(store, !isFinal);
         if (get().activeId === conversationId) {
           set({ messages: [...conv.messages] });
         }

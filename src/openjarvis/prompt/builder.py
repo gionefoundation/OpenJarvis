@@ -271,14 +271,17 @@ class SystemPromptBuilder:
         return self._truncate(content, max_chars)
 
     def _truncate(self, text: str, max_chars: int) -> str:
+        if max_chars <= 0:
+            return ""
         if self._sp_config.truncation_strategy == "head_tail":
             head_size = int(max_chars * 0.7)
             tail_size = int(max_chars * 0.2)
             omitted = len(text) - head_size - tail_size
+            tail = text[-tail_size:] if tail_size > 0 else ""
             return (
                 text[:head_size]
                 + f"\n\n[...truncated {omitted} chars...]\n\n"
-                + text[-tail_size:]
+                + tail
             )
         return text[:max_chars] + "\n[...truncated...]"
 

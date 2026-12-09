@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
@@ -200,6 +203,33 @@ class TestOpenAICompatHealth:
                 side_effect=httpx.ConnectError("refused")
             )
             assert engine.health() is False
+
+class TestOpenAICompatSlowHealth:
+    def test_health_allows_slow_model_catalog(self) -> None:
+        class SlowModelHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                time.sleep(2.2)
+                body = b'{"data":[]}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowModelHandler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        slow_engine = VLLMEngine(host=f"http://127.0.0.1:{server.server_port}")
+        try:
+            assert slow_engine.health() is True
+        finally:
+            slow_engine.close()
+            server.shutdown()
+            server.server_close()
+            thread.join()
 
 
 @requires_respx

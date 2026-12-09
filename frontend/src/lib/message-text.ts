@@ -8,6 +8,20 @@ export function stripThinkTags(text: string): string {
 }
 
 /**
+ * Strip complete <think>...</think> blocks while streaming, pausing before any
+ * unclosed trailing <think> block so internal reasoning is never spoken aloud.
+ */
+export function stripStreamingThinkTags(text: string): string {
+  let cleaned = text.replace(/<think>[\s\S]*?<\/think>\s*/gi, '');
+  cleaned = cleaned.replace(/^[\s\S]*?<\/think>\s*/i, '');
+  const openIdx = cleaned.search(/<think>/i);
+  if (openIdx !== -1) {
+    cleaned = cleaned.slice(0, openIdx);
+  }
+  return cleaned;
+}
+
+/**
  * Turn a (usually markdown) answer into text that sounds right when read aloud: no emphasis
  * markers, heading hashes, list bullets, link syntax, bare URLs or emoji, code blocks replaced
  * by a short note, and a pause after lines that lack final punctuation.

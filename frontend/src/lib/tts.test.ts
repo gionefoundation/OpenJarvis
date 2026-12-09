@@ -252,3 +252,38 @@ describe('autoplay gating', () => {
     ).toBe(false);
   });
 });
+
+describe('streaming dictation playback', () => {
+  it('speaks incremental sentences during streaming and flushes remainder without duplicate replay', async () => {
+    synth.mockResolvedValue(new Blob(['mp3']));
+    const flush = () => new Promise<void>((r) => setTimeout(r, 0));
+
+    useTtsStore.getState().feedStream('chat-1', 'Bhai, YouTube Brave mein khul gaya hai. ');
+    await flush();
+
+    expect(synth).toHaveBeenCalledTimes(1);
+    expect(synth).toHaveBeenNthCalledWith(1, 'Bhai, YouTube Brave mein khul gaya hai.', expect.anything());
+    expect(FakeAudio.instances).toHaveLength(1);
+    expect(useTtsStore.getState().state).toBe('speaking');
+
+    useTtsStore.getState().finishStream(
+      'chat-1',
+      'msg-1',
+      'Bhai, YouTube Brave mein khul gaya hai. Ab play karta hoon',
+    );
+    await flush();
+
+    expect(synth).toHaveBeenCalledTimes(2);
+    expect(synth).toHaveBeenNthCalledWith(2, 'Ab play karta hoon', expect.anything());
+    expect(useTtsStore.getState().autoSpokenId).toBe('msg-1');
+
+    FakeAudio.instances[0].onended?.();
+    await flush();
+
+    expect(FakeAudio.instances).toHaveLength(2);
+    FakeAudio.instances[1].onended?.();
+    await flush();
+
+    expect(useTtsStore.getState().state).toBe('idle');
+  });
+});

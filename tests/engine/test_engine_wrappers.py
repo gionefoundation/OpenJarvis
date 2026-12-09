@@ -167,3 +167,27 @@ async def test_multi_routes_stream_full_by_model():
         result_b.append(chunk)
 
     assert result_b[0].content == "from B"
+
+
+def test_tool_using_agent_does_not_double_publish_events_through_multi_engine():
+    """MultiEngine wrapping an InstrumentedEngine must not cause double INFERENCE_END."""
+    from openjarvis.agents._stubs import AgentResult, ToolUsingAgent
+    from openjarvis.core.events import EventType
+
+    class _DummyToolAgent(ToolUsingAgent):
+        agent_id = "dummy"
+
+        def run(self, input, context=None, **kwargs):
+            return AgentResult(content="ok")
+
+    inner = _FakeStreamFullEngine([])
+    inner.list_models = lambda: ["fake-model"]
+    bus = EventBus(record_history=True)
+    instrumented = InstrumentedEngine(inner, bus)
+    multi = MultiEngine([("vllm", instrumented)])
+
+    agent = _DummyToolAgent(multi, "fake-model", bus=bus)
+    agent._generate([Message(role=Role.USER, content="hi")])
+
+    ends = [e for e in bus.history if e.event_type == EventType.INFERENCE_END]
+    assert len(ends) == 1

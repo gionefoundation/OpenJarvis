@@ -7,8 +7,10 @@ httpx directly so no cloud SDK packages are required.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import threading
 from collections.abc import AsyncIterator
 from typing import Any, Sequence
 
@@ -16,6 +18,25 @@ import httpx
 
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.types import Message
+
+# Shared per-loop AsyncClient pool & mtime-cached cloud-keys.env lookup.
+_ASYNC_CLIENTS_LOCK = threading.Lock()
+_ASYNC_CLIENTS: dict[int, tuple[float, httpx.AsyncClient]] = {}
+_KEYS_LOCK = threading.Lock()
+_KEYS_CACHE_MTIME: float | None = None
+_KEYS_CACHE: dict[str, str] = {}
+
+
+def _get_shared_client(timeout: float = 180.0) -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    with _ASYNC_CLIENTS_LOCK:
+        entry = _ASYNC_CLIENTS.get(key)
+        if entry is not None and not entry[1].is_closed and entry[0] >= timeout:
+            return entry[1]
+        client = httpx.AsyncClient(timeout=timeout)
+        _ASYNC_CLIENTS[key] = (timeout, client)
+        return client
 
 # ---------------------------------------------------------------------------
 # Key / provider detection
@@ -39,24 +60,51 @@ _LOCAL_HF_ORGS = (
     "unsloth/",
     "lmstudio-community/",
 )
+# OmniRoute virtual provider prefixes — routed through OmniRoute (vllm engine), not OpenRouter.
+_OMNIROUTE_PREFIXES = (
+    "codex/",
+    "agy/",
+    "ddgw/",
+    "kiro/",
+    "github/",
+    "gemini/",
+    "auto/",
+)
 
 
 def _load_keys() -> dict[str, str]:
-    """Read available cloud keys every call so live updates are picked up."""
-    keys: dict[str, str] = {}
-    # File first, then fall back to process environment
+    """Read available cloud keys, caching file reads by mtime."""
+    global _KEYS_CACHE_MTIME, _KEYS_CACHE
+    file_keys: dict[str, str] = {}
     if _CLOUD_ENV_FILE.exists():
-        for raw in _CLOUD_ENV_FILE.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                val = v.strip()
-                if (val.startswith('"') and val.endswith('"')) or (
-                    val.startswith("'") and val.endswith("'")
-                ):
-                    if len(val) >= 2:
-                        val = val[1:-1]
-                keys[k.strip()] = val
+        try:
+            mtime = _CLOUD_ENV_FILE.stat().st_mtime
+        except OSError:
+            mtime = -1.0
+        with _KEYS_LOCK:
+            if _KEYS_CACHE_MTIME == mtime:
+                file_keys = dict(_KEYS_CACHE)
+            else:
+                try:
+                    raw_text = _CLOUD_ENV_FILE.read_text(encoding="utf-8")
+                except OSError:
+                    raw_text = ""
+                parsed: dict[str, str] = {}
+                for raw in raw_text.splitlines():
+                    line = raw.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        k, v = line.split("=", 1)
+                        val = v.strip()
+                        if (val.startswith('"') and val.endswith('"')) or (
+                            val.startswith("'") and val.endswith("'")
+                        ):
+                            if len(val) >= 2:
+                                val = val[1:-1]
+                        parsed[k.strip()] = val
+                _KEYS_CACHE = parsed
+                _KEYS_CACHE_MTIME = mtime
+                file_keys = dict(parsed)
+    keys = file_keys
     # Process env can override (e.g. during testing)
     for name in (
         "OPENAI_API_KEY",
@@ -91,6 +139,8 @@ def get_provider(model: str) -> str | None:
         return "atlascloud"
     if any(model.startswith(org) for org in _LOCAL_HF_ORGS):
         return None  # local model, never route to cloud
+    if any(model.startswith(p) for p in _OMNIROUTE_PREFIXES):
+        return None  # OmniRoute virtual route, never hijack to OpenRouter
     if "/" in model:  # openrouter format: "meta-llama/llama-3-8b"
         return "openrouter"
     return None
@@ -185,30 +235,31 @@ async def _stream_openai(
         "stream": True,
     }
 
-    async with httpx.AsyncClient(timeout=180) as client:
-        async with client.stream(
-            "POST",
-            f"{base_url}/chat/completions",
-            json=payload,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-        ) as resp:
-            resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                if not line.startswith("data: "):
-                    continue
-                data = line[6:].strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data)
-                    delta = chunk["choices"][0]["delta"].get("content") or ""
-                    if delta:
-                        yield delta
-                except Exception:
-                    pass
+    client = _get_shared_client(180.0)
+    async with client.stream(
+        "POST",
+        f"{base_url}/chat/completions",
+        json=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+    ) as resp:
+        resp.raise_for_status()
+        async for line in resp.aiter_lines():
+            if not line.startswith("data: "):
+                continue
+            data = line[6:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+                choices = chunk.get("choices") or []
+                delta = choices[0].get("delta", {}).get("content") or "" if choices else ""
+                if delta:
+                    yield delta
+            except Exception:
+                pass
 
 
 async def _stream_anthropic(
@@ -233,30 +284,30 @@ async def _stream_anthropic(
     if system_text:
         payload["system"] = system_text
 
-    async with httpx.AsyncClient(timeout=180) as client:
-        async with client.stream(
-            "POST",
-            "https://api.anthropic.com/v1/messages",
-            json=payload,
-            headers={
-                "x-api-key": api_key,
-                "anthropic-version": "2023-06-01",
-                "Content-Type": "application/json",
-            },
-        ) as resp:
-            resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                if not line.startswith("data: "):
-                    continue
-                data = line[6:].strip()
-                try:
-                    event = json.loads(data)
-                    if event.get("type") == "content_block_delta":
-                        text = event.get("delta", {}).get("text", "")
-                        if text:
-                            yield text
-                except Exception:
-                    pass
+    client = _get_shared_client(180.0)
+    async with client.stream(
+        "POST",
+        "https://api.anthropic.com/v1/messages",
+        json=payload,
+        headers={
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        },
+    ) as resp:
+        resp.raise_for_status()
+        async for line in resp.aiter_lines():
+            if not line.startswith("data: "):
+                continue
+            data = line[6:].strip()
+            try:
+                event = json.loads(data)
+                if event.get("type") == "content_block_delta":
+                    text = event.get("delta", {}).get("text", "")
+                    if text:
+                        yield text
+            except Exception:
+                pass
 
 
 async def _stream_google(
@@ -279,31 +330,39 @@ async def _stream_google(
         },
     }
 
+    # Pass Gemini key via header rather than URL query string so error messages
+    # never leak credentials into logs or SSE error responses.
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{model}:streamGenerateContent?alt=sse&key={api_key}"
+        f"{model}:streamGenerateContent?alt=sse"
     )
 
-    async with httpx.AsyncClient(timeout=180) as client:
-        async with client.stream("POST", url, json=payload) as resp:
-            resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                if not line.startswith("data: "):
-                    continue
-                data = line[6:].strip()
-                try:
-                    chunk = json.loads(data)
-                    parts = (
-                        chunk.get("candidates", [{}])[0]
-                        .get("content", {})
-                        .get("parts", [])
-                    )
-                    for part in parts:
-                        text = part.get("text", "")
-                        if text:
-                            yield text
-                except Exception:
-                    pass
+    client = _get_shared_client(180.0)
+    async with client.stream(
+        "POST",
+        url,
+        json=payload,
+        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+    ) as resp:
+        resp.raise_for_status()
+        async for line in resp.aiter_lines():
+            if not line.startswith("data: "):
+                continue
+            data = line[6:].strip()
+            try:
+                chunk = json.loads(data)
+                candidates = chunk.get("candidates") or []
+                parts = (
+                    candidates[0].get("content", {}).get("parts", [])
+                    if candidates
+                    else []
+                )
+                for part in parts:
+                    text = part.get("text", "")
+                    if text:
+                        yield text
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------

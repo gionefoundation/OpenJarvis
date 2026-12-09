@@ -87,14 +87,13 @@ def load_mcp_tools_from_config(
     # Imported lazily so that `openjarvis.mcp.loader` can be imported
     # cheaply from CLI startup paths without dragging in the heavy MCP
     # client stack until something actually wants to discover tools.
+    from concurrent.futures import ThreadPoolExecutor
     from openjarvis.mcp.client import MCPClient
     from openjarvis.mcp.transport import StdioTransport, StreamableHTTPTransport
     from openjarvis.tools.mcp_adapter import MCPToolProvider
 
-    tools: list["BaseTool"] = []
-    clients: list["MCPClient"] = []
-
-    for server_cfg in server_list:
+    def _load_one(server_cfg: Any) -> tuple[list["BaseTool"], Optional["MCPClient"]]:
+        cfg: dict[str, Any] = {}
         try:
             cfg = json.loads(server_cfg) if isinstance(server_cfg, str) else server_cfg
             name = cfg.get("name", "<unnamed>")
@@ -106,13 +105,35 @@ def load_mcp_tools_from_config(
             if url:
                 transport = StreamableHTTPTransport(url=url, token=token)
             elif command:
-                transport = StdioTransport(command=[command] + args)
+                env_map: dict[str, str] = {}
+                raw_env_file = cfg.get("env_file")
+                if raw_env_file:
+                    env_path = Path(raw_env_file)
+                    if not env_path.is_absolute() and config_dir is not None:
+                        env_path = config_dir / env_path
+                    if env_path.is_file():
+                        for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                            stripped = line.strip()
+                            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                                continue
+                            k, v = stripped.split("=", 1)
+                            env_map[k.strip()] = v.strip().strip('"').strip("'")
+                if isinstance(cfg.get("env"), dict):
+                    for k, v in cfg["env"].items():
+                        env_map[str(k)] = str(v)
+                if env_map:
+                    transport = StdioTransport(
+                        command=[command] + args,
+                        env=env_map,
+                    )
+                else:
+                    transport = StdioTransport(command=[command] + args)
             else:
                 logger.warning(
                     "MCP server '%s' has neither 'url' nor 'command' — skipping",
                     name,
                 )
-                continue
+                return [], None
 
             client = MCPClient(transport)
             try:
@@ -124,7 +145,7 @@ def load_mcp_tools_from_config(
                 try:
                     client.close()
                 except Exception as cleanup_exc:
-                    # Cleanup is best-effort here.  Preserve the initialize()
+                    # Cleanup is best-effort here. Preserve the initialize()
                     # exception as the discovery failure while still making a
                     # failed cleanup visible to operators.
                     logger.warning(
@@ -135,10 +156,15 @@ def load_mcp_tools_from_config(
                         exc_info=True,
                     )
                 raise
-            clients.append(client)
-
-            provider = MCPToolProvider(client)
-            discovered = provider.discover()
+            try:
+                provider = MCPToolProvider(client)
+                discovered = provider.discover()
+            except Exception:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+                raise
 
             include_tools = set(cfg.get("include_tools", []))
             exclude_tools = set(cfg.get("exclude_tools", []))
@@ -146,19 +172,33 @@ def load_mcp_tools_from_config(
                 discovered = [t for t in discovered if t.spec.name in include_tools]
             if exclude_tools:
                 discovered = [t for t in discovered if t.spec.name not in exclude_tools]
-            if allowed_names:
+            if allowed_names is not None:
                 discovered = [t for t in discovered if t.spec.name in allowed_names]
 
-            tools.extend(discovered)
             logger.info(
                 "Discovered %d MCP tools from server '%s'", len(discovered), name
             )
+            return discovered, client
         except Exception as exc:  # per-server isolation
             logger.warning(
                 "Failed to discover MCP tools from '%s': %s",
-                cfg.get("name", "<unnamed>") if "cfg" in locals() else "<unparsed>",
+                cfg.get("name", "<unnamed>") if isinstance(cfg, dict) else "<unparsed>",
                 exc,
             )
-            continue
+            return [], None
+
+    tools: list["BaseTool"] = []
+    clients: list["MCPClient"] = []
+    if not server_list:
+        return tools, clients
+
+    max_workers = min(8, len(server_list))
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="mcp-init") as pool:
+        results = list(pool.map(_load_one, server_list))
+
+    for discovered, client in results:
+        if client is not None:
+            clients.append(client)
+        tools.extend(discovered)
 
     return tools, clients

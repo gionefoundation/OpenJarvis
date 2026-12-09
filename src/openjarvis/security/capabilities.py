@@ -153,10 +153,9 @@ class CapabilityPolicy:
         # Check grants
         for grant in policy.grants:
             if _glob_match(grant.capability, capability):
-                if resource and grant.pattern != "*":
-                    if _glob_match(grant.pattern, resource):
-                        return True
-                else:
+                if grant.pattern == "*":
+                    return True
+                if resource and _glob_match(grant.pattern, resource):
                     return True
 
         # No matching grant found
@@ -175,7 +174,7 @@ class CapabilityPolicy:
         """Load an explicitly configured policy, rejecting incomplete policy data."""
         # A missing/malformed file must not silently discard configured denies.
         # Validate the complete document before applying any grants.
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or not isinstance(data.get("agents"), list):
             raise ValueError("Capability policy must contain an agents list")
         for agent_data in data["agents"]:
@@ -225,7 +224,7 @@ class CapabilityPolicy:
                     "deny": policy.deny,
                 }
             )
-        path.write_text(json.dumps({"agents": agents}, indent=2))
+        path.write_text(json.dumps({"agents": agents}, indent=2), encoding="utf-8")
 
 
 # Canonical capability requirements for every in-tree tool.  This table is a

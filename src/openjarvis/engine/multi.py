@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, Dict, List
 
@@ -22,60 +24,90 @@ class MultiEngine(InferenceEngine):
     """
 
     engine_id = "multi"
+    _REFRESH_COOLDOWN_SECONDS = 5.0
 
     def __init__(self, engines: list[tuple[str, InferenceEngine]]) -> None:
         self._engines = engines
+        self._lock = threading.RLock()
         self._model_map: Dict[str, InferenceEngine] = {}
         self._model_key_map: Dict[str, str] = {}
+        self._last_refresh_at: float = 0.0
         self._refresh_map()
 
     def _refresh_map(self) -> None:
-        model_map: Dict[str, InferenceEngine] = {}
-        key_map: Dict[str, str] = {}
-        for key, engine in self._engines:
-            try:
-                model_ids = engine.list_models()
-            except Exception as exc:
-                logger.debug("Failed to list models for %s: %s", key, exc)
-                # A transient discovery outage must not erase known ownership
-                # and let a private org/model request switch to a cloud route.
-                model_ids = [
-                    model
-                    for model, owner in self._model_map.items()
-                    if owner is engine and self._model_key_map.get(model) == key
-                ]
-            for model_id in model_ids:
-                model_map[model_id] = engine
-                key_map[model_id] = key
-        self._model_map = model_map
-        self._model_key_map = key_map
+        with self._lock:
+            model_map: Dict[str, InferenceEngine] = {}
+            key_map: Dict[str, str] = {}
+            for key, engine in self._engines:
+                try:
+                    model_ids = engine.list_models()
+                except Exception as exc:
+                    logger.debug("Failed to list models for %s: %s", key, exc)
+                    model_ids = []
+                if not model_ids:
+                    # A transient discovery outage (including engines that return [] on timeout)
+                    # must not erase known ownership and let requests 404 or switch to cloud.
+                    model_ids = [
+                        model
+                        for model, owner in self._model_map.items()
+                        if owner is engine and self._model_key_map.get(model) == key
+                    ]
+                for model_id in model_ids:
+                    model_map[model_id] = engine
+                    key_map[model_id] = key
+            self._model_map = model_map
+            self._model_key_map = key_map
+            self._last_refresh_at = time.monotonic()
 
-    _CLOUD_PREFIXES = ("gpt-", "o1-", "o3-", "o4-", "claude-", "gemini-", "openrouter/")
+    _CLOUD_PREFIXES = (
+        "gpt-",
+        "o1-",
+        "o3-",
+        "o4-",
+        "chatgpt-",
+        "claude-",
+        "gemini-",
+        "openrouter/",
+        "atlascloud/",
+        "minimax",
+        "deepseek",
+        "codex/",
+    )
 
-    def _engine_for(self, model: str) -> InferenceEngine:
-        """Find the engine that owns a model, refreshing the map once if needed."""
-        engine = self._model_map.get(model)
-        if engine is not None:
-            return engine
-        # Refresh and retry (a new model may have been pulled)
-        self._refresh_map()
-        engine = self._model_map.get(model)
-        if engine is not None:
-            return engine
-        # If model looks like a cloud model, route to the cloud engine
-        # rather than falling back to the local engine (which would 404).
+    def _cloud_engine_if_configured(self, model: str) -> InferenceEngine | None:
         if any(model.startswith(p) for p in self._CLOUD_PREFIXES):
             for key, eng in self._engines:
                 if key == "cloud":
-                    logger.info("Routing cloud model %r to cloud engine", model)
                     return eng
+        return None
+
+    def _engine_for(self, model: str) -> InferenceEngine:
+        """Find the engine that owns a model, refreshing the map once if needed."""
+        with self._lock:
+            engine = self._model_map.get(model)
+        if engine is not None:
+            return engine
+        # Fast-path known cloud prefixes before polling local backends on every turn.
+        cloud_eng = self._cloud_engine_if_configured(model)
+        if cloud_eng is not None:
+            logger.info("Routing cloud model %r to cloud engine", model)
+            return cloud_eng
+        # Refresh and retry (a new model may have been pulled), subject to cooldown.
+        if (time.monotonic() - self._last_refresh_at) >= self._REFRESH_COOLDOWN_SECONDS:
+            self._refresh_map()
+            with self._lock:
+                engine = self._model_map.get(model)
+            if engine is not None:
+                return engine
         # Non-cloud models: do NOT silently fall back to cloud. A transient
         # vLLM outage during a long agentic run would otherwise route every
         # call to cloud, producing confusing "invalid model ID" errors
         # across all tasks.
+        with self._lock:
+            known = ", ".join(sorted(self._model_map.keys())) or "<none>"
         raise ValueError(
             f"Model {model!r} not found in any engine "
-            f"(known: {', '.join(sorted(self._model_map.keys())) or '<none>'}). "
+            f"(known: {known}). "
             f"Check that the expected backend (e.g. vLLM server) is reachable."
         )
 
@@ -127,19 +159,52 @@ class MultiEngine(InferenceEngine):
             yield chunk
 
     def list_models(self) -> List[str]:
+        with self._lock:
+            if self._model_map and (time.monotonic() - self._last_refresh_at) < 30.0:
+                return list(self._model_map.keys())
         self._refresh_map()
-        return list(self._model_map.keys())
+        with self._lock:
+            return list(self._model_map.keys())
 
     def engine_key_for(self, model: str) -> str | None:
         """Return the registry key of the engine advertising *model*."""
-        key = self._model_key_map.get(model)
+        with self._lock:
+            key = self._model_key_map.get(model)
         if key is not None:
             return key
-        self._refresh_map()
-        return self._model_key_map.get(model)
+        if any(model.startswith(p) for p in self._CLOUD_PREFIXES):
+            for eng_key, _ in self._engines:
+                if eng_key == "cloud":
+                    return "cloud"
+        if (time.monotonic() - self._last_refresh_at) >= self._REFRESH_COOLDOWN_SECONDS:
+            self._refresh_map()
+        with self._lock:
+            return self._model_key_map.get(model)
+
+    def publishes_events_for(self, model: str) -> bool:
+        """Whether the routed engine for *model* already emits inference events."""
+        try:
+            return bool(getattr(self._engine_for(model), "_publishes_events", False))
+        except Exception:
+            return False
 
     def health(self) -> bool:
-        return any(engine.health() for _key, engine in self._engines)
+        if not self._engines:
+            return False
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        def _check(eng: InferenceEngine) -> bool:
+            try:
+                return bool(eng.health())
+            except Exception:
+                return False
+
+        with ThreadPoolExecutor(max_workers=len(self._engines)) as pool:
+            futures = [pool.submit(_check, engine) for _key, engine in self._engines]
+            for fut in as_completed(futures):
+                if fut.result():
+                    return True
+        return False
 
     def close(self) -> None:
         for _key, engine in self._engines:

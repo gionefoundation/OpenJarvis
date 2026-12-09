@@ -269,6 +269,20 @@ class BaseAgent(ABC):
         messages.append(Message(role=Role.USER, content=input))
         return messages
 
+    @staticmethod
+    def _engine_publishes_events(engine: Any, model: str) -> bool:
+        """Walk wrapper layers (e.g. GuardrailsEngine -> MultiEngine) for event support."""
+        current = engine
+        for _ in range(8):
+            if current is None:
+                return False
+            if hasattr(current, "publishes_events_for"):
+                return bool(current.publishes_events_for(model))
+            if getattr(current, "_publishes_events", False):
+                return True
+            current = getattr(current, "_engine", getattr(current, "_inner", None))
+        return False
+
     def _generate(self, messages: list[Message], **extra_kwargs: Any) -> dict:
         """Call ``engine.generate()`` with stored defaults.
 
@@ -276,7 +290,8 @@ class BaseAgent(ABC):
         Publishes INFERENCE_START/END events on the bus when the engine
         does not publish its own (i.e. non-instrumented engines).
         """
-        if self._bus and not getattr(self._engine, "_publishes_events", False):
+        publishes_events = self._engine_publishes_events(self._engine, self._model)
+        if self._bus and not publishes_events:
             engine_id = getattr(self._engine, "engine_id", "")
             self._bus.publish(
                 EventType.INFERENCE_START,
@@ -302,7 +317,7 @@ class BaseAgent(ABC):
             **gen_kwargs,
         )
 
-        if self._bus and not getattr(self._engine, "_publishes_events", False):
+        if self._bus and not publishes_events:
             usage = result.get("usage", {})
             self._bus.publish(
                 EventType.INFERENCE_END,

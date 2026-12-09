@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Sequence  # noqa: I001
+from typing import Any, Dict, List, Optional, Sequence, Union  # noqa: I001
 
 # ---------------------------------------------------------------------------
 # Enums
@@ -63,7 +63,7 @@ class Message:
     """A single chat message (OpenAI-compatible structure)."""
 
     role: Role
-    content: str | None = ""
+    content: Union[str, List[Dict[str, Any]], None] = ""
     name: Optional[str] = None
     tool_calls: Optional[List[ToolCall]] = None
     tool_call_id: Optional[str] = None
@@ -76,6 +76,16 @@ class Message:
     @property
     def text(self) -> str:
         """Return message content as text, treating ``None`` as empty."""
+        if isinstance(self.content, list):
+            parts = []
+            for p in self.content:
+                if isinstance(p, dict):
+                    t = p.get("text")
+                    if isinstance(t, str):
+                        parts.append(t)
+                elif isinstance(p, str):
+                    parts.append(p)
+            return " ".join(parts).strip()
         return self.content or ""
 
 

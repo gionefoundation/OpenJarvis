@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from typing import NoReturn
 
 import httpx
@@ -63,6 +64,11 @@ class AsyncHTTPEngineMixin:
     # ``None`` defaults keep engine ``__init__``s free of mixin bookkeeping.
     _async_client: httpx.AsyncClient | None = None
     _async_client_loop: asyncio.AbstractEventLoop | None = None
+    _async_client_lock: threading.Lock = threading.Lock()
+
+    @staticmethod
+    def _is_context_length_response(detail: str) -> bool:
+        return looks_like_context_length_error(detail)
 
     def _make_async_client(self) -> httpx.AsyncClient:
         """Build an async client that honours the configured timeout."""
@@ -74,36 +80,36 @@ class AsyncHTTPEngineMixin:
         )
 
     def _get_async_client(self) -> httpx.AsyncClient:
-        """Return the shared async client for the running event loop.
-
-        Reusing one client across calls preserves connection pooling — without
-        it every conversation turn pays a fresh TCP (and TLS) handshake. The
-        client is cached per event loop: pooled connections die with their
-        loop, so CLI flows that run ``asyncio.run()`` per turn transparently
-        get a fresh client while a long-lived server loop keeps one pool.
-        """
+        """Return the shared async client for the running event loop."""
         loop = asyncio.get_running_loop()
-        client = self._async_client
-        if client is None or client.is_closed or self._async_client_loop is not loop:
-            # Any previous client belonged to a finished loop; its pooled
-            # connections are already dead, so just drop the reference.
-            client = self._make_async_client()
-            self._async_client = client
-            self._async_client_loop = loop
-        return client
+        with self._async_client_lock:
+            client = self._async_client
+            if client is None or client.is_closed or self._async_client_loop is not loop:
+                client = self._make_async_client()
+                self._async_client = client
+                self._async_client_loop = loop
+            return client
 
     def _close_async_client(self) -> None:
         """Best-effort close of the shared async client (for ``close()``)."""
-        client = self._async_client
-        loop = self._async_client_loop
-        self._async_client = None
-        self._async_client_loop = None
+        with self._async_client_lock:
+            client = self._async_client
+            loop = self._async_client_loop
+            self._async_client = None
+            self._async_client_loop = None
         if client is None or client.is_closed:
             return
         try:
             if loop is not None and not loop.is_closed():
                 if loop.is_running():
-                    loop.create_task(client.aclose())
+                    try:
+                        running = asyncio.get_running_loop()
+                    except RuntimeError:
+                        running = None
+                    if running is loop:
+                        loop.create_task(client.aclose())
+                    else:
+                        asyncio.run_coroutine_threadsafe(client.aclose(), loop)
                 else:
                     loop.run_until_complete(client.aclose())
         except Exception:  # noqa: BLE001 — cleanup must never mask the close

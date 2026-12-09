@@ -182,6 +182,98 @@ class OrchestratorAgent(ToolUsingAgent):
             )
         return self._governance_denial(tc.name, "policy denied the call")
 
+    def _normalize_memory_save_call(self, tool_call: ToolCall) -> ToolCall:
+        """Map the common legacy ``memory_save`` name to a local memory tool."""
+        if tool_call.name != "memory_save":
+            return tool_call
+
+        try:
+            params = json.loads(tool_call.arguments) if tool_call.arguments else {}
+        except (json.JSONDecodeError, TypeError):
+            return tool_call
+        if not isinstance(params, dict):
+            return tool_call
+
+        content = params.get("content") or params.get("entry")
+        if not isinstance(content, str) or not content.strip():
+            return tool_call
+
+        key = params.get("key")
+        entry = content.strip()
+        if isinstance(key, str) and key.strip():
+            entry = f"{key.strip()}: {entry}"
+
+        tool_names = {
+            getattr(getattr(tool, "spec", None), "name", "") for tool in self._tools
+        }
+        if "memory_manage" in tool_names:
+            return ToolCall(
+                id=tool_call.id,
+                name="memory_manage",
+                arguments=json.dumps({"action": "add", "entry": entry}),
+            )
+        if "memory_store" in tool_names:
+            return ToolCall(
+                id=tool_call.id,
+                name="memory_store",
+                arguments=json.dumps(
+                    {"content": entry, "source": "agent-memory"}
+                ),
+            )
+        return tool_call
+
+    @staticmethod
+    def _memory_write_signature(tool_call: ToolCall) -> str | None:
+        """Return a stable signature for a local memory mutation."""
+        if tool_call.name == "memory_store":
+            is_write = True
+        elif tool_call.name == "memory_manage":
+            try:
+                params = json.loads(tool_call.arguments) if tool_call.arguments else {}
+            except (json.JSONDecodeError, TypeError):
+                return None
+            is_write = isinstance(params, dict) and params.get("action") in {
+                "add",
+                "update",
+                "remove",
+            }
+        else:
+            return None
+
+        if not is_write:
+            return None
+        try:
+            params = json.loads(tool_call.arguments) if tool_call.arguments else {}
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(params, dict):
+            return None
+        canonical = json.dumps(params, sort_keys=True, separators=(",", ":"))
+        return f"{tool_call.name}:{canonical}"
+
+    @staticmethod
+    def _memory_loop_result(
+        tool_results: list[ToolResult],
+        *,
+        turns: int,
+        prompt_tokens: int,
+        completion_tokens: int,
+    ) -> AgentResult:
+        """Finish safely when the model repeats a successful memory write."""
+        return AgentResult(
+            content=(
+                "The OpenJarvis memory action succeeded. I stopped a repeated "
+                "action to avoid changing it again."
+            ),
+            tool_results=tool_results,
+            turns=turns,
+            metadata={
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        )
+
     # ------------------------------------------------------------------
     # Structured mode (THOUGHT/TOOL/INPUT/FINAL_ANSWER)
     # ------------------------------------------------------------------
@@ -427,19 +519,81 @@ class OrchestratorAgent(ToolUsingAgent):
             system_prompt=self._system_prompt,
         )
 
-        # Get OpenAI-format tool definitions
-        openai_tools = self._executor.get_openai_tools() if self._tools else []
+        # Compact long conversation history budget before the loop starts
+        from openjarvis.traces.token_audit import (
+            TokenAuditRecord,
+            analyze_message_tokens,
+            compact_history_budget,
+        )
+
+        messages = compact_history_budget(messages)
+
+        # Scope/filter OpenAI tool schemas when caller passes allowed_tool_names
+        allowed_tool_names = None
+        if context is not None and isinstance(context.metadata, dict):
+            allowed_tool_names = context.metadata.get("allowed_tool_names")
+
+        all_openai_tools = self._executor.get_openai_tools() if self._tools else []
+        if allowed_tool_names is not None:
+            allowed_set = set(allowed_tool_names)
+            openai_tools = [
+                td
+                for td in all_openai_tools
+                if (td.get("function") or {}).get("name") in allowed_set
+            ]
+        else:
+            openai_tools = all_openai_tools
 
         all_tool_results: list[ToolResult] = []
+        successful_memory_writes: set[str] = set()
         turns = 0
         total_prompt_tokens = 0
         total_completion_tokens = 0
+        last_prompt_tokens = 0
+        model_calls = 0
+        latest_provider_usage: dict[str, Any] = {}
+        audit_buckets = analyze_message_tokens(messages, tools=openai_tools)
+        req_id = (
+            context.metadata.get("request_id", "")
+            if context is not None and isinstance(context.metadata, dict)
+            else ""
+        )
+        cancel_check = (
+            context.metadata.get("cancel_check")
+            if context is not None and isinstance(context.metadata, dict)
+            else None
+        )
+
+        def request_cancelled() -> bool:
+            if not callable(cancel_check):
+                return False
+            try:
+                return bool(cancel_check())
+            except Exception:
+                logger.debug("Chat cancellation check failed", exc_info=True)
+                return False
+
+        def cancelled_result() -> AgentResult:
+            return AgentResult(
+                content="",
+                turns=turns,
+                metadata={
+                    "cancelled": True,
+                    "prompt_tokens": total_prompt_tokens,
+                    "completion_tokens": total_completion_tokens,
+                    "total_tokens": total_prompt_tokens + total_completion_tokens,
+                },
+            )
 
         for _turn in range(self._max_turns):
             turns += 1
 
+            if request_cancelled():
+                return cancelled_result()
+
             if self._loop_guard:
                 messages = self._loop_guard.compress_context(messages)
+            messages = compact_history_budget(messages)
 
             # Build generate kwargs
             gen_kwargs: dict[str, Any] = {}
@@ -447,20 +601,52 @@ class OrchestratorAgent(ToolUsingAgent):
                 gen_kwargs["tools"] = openai_tools
 
             result = self._generate(messages, **gen_kwargs)
+            model_calls += 1
 
             # Accumulate token usage
             usage = result.get("usage", {})
-            total_prompt_tokens += usage.get("prompt_tokens", 0)
-            total_completion_tokens += usage.get("completion_tokens", 0)
+            if isinstance(usage, dict):
+                last_prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+                total_prompt_tokens += last_prompt_tokens
+                total_completion_tokens += int(usage.get("completion_tokens", 0) or 0)
+                latest_provider_usage = dict(usage)
+            audit_buckets = analyze_message_tokens(messages, tools=openai_tools)
 
             content = result.get("content", "")
             raw_tool_calls = result.get("tool_calls", [])
 
-            # No tool calls -> check continuation, then final answer
+            # A cancellation that arrived during model generation must stop
+            # before executing any tool requested by that now-abandoned turn.
+            if request_cancelled():
+                return cancelled_result()
+
+            # No tool calls -> check continuation (skip when stop finish_reason on concise output)
             if not raw_tool_calls:
-                content = self._check_continuation(result, messages)
+                if result.get("finish_reason") == "length":
+                    content = self._check_continuation(result, messages)
+                    cont_usage = result.get("continuation_usage")
+                    if isinstance(cont_usage, dict):
+                        model_calls += 1
+                        total_prompt_tokens += int(cont_usage.get("prompt_tokens", 0) or 0)
+                        total_completion_tokens += int(cont_usage.get("completion_tokens", 0) or 0)
                 content = self._strip_think_tags(content)
                 self._emit_turn_end(turns=turns, content_length=len(content))
+                audit_rec = TokenAuditRecord(
+                    request_id=str(req_id),
+                    model=str(self._model),
+                    route_mode="agent_tools" if openai_tools else "agent_chat",
+                    model_calls=model_calls,
+                    cumulative_across_turns=model_calls > 1,
+                    input_tokens_reported=total_prompt_tokens,
+                    output_tokens_reported=total_completion_tokens,
+                    last_call_input_tokens=last_prompt_tokens,
+                    system_prompt_tokens=audit_buckets["system_prompt_tokens"],
+                    history_tokens=audit_buckets["history_tokens"],
+                    memory_tokens=audit_buckets["memory_tokens"],
+                    tool_schema_tokens=audit_buckets["tool_schema_tokens"],
+                    tool_output_tokens=audit_buckets["tool_output_tokens"],
+                    provider_usage=latest_provider_usage,
+                )
                 return AgentResult(
                     content=content,
                     tool_results=all_tool_results,
@@ -469,18 +655,35 @@ class OrchestratorAgent(ToolUsingAgent):
                         "prompt_tokens": total_prompt_tokens,
                         "completion_tokens": total_completion_tokens,
                         "total_tokens": total_prompt_tokens + total_completion_tokens,
+                        "token_audit": audit_rec.to_dict(),
                     },
                 )
 
-            # Build ToolCall objects from raw dicts
-            tool_calls = [
-                ToolCall(
-                    id=tc.get("id", f"call_{i}"),
-                    name=tc.get("name", ""),
-                    arguments=tc.get("arguments", "{}"),
+            # Build ToolCall objects from raw dicts (supports both flat
+            # {"name", "arguments"} and nested {"function": {"name", "arguments"}})
+            tool_calls = []
+            for i, tc in enumerate(raw_tool_calls):
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                tc_id = tc.get("id")
+                tc_name = tc.get("name") or fn.get("name") or ""
+                raw_args = tc.get("arguments")
+                if raw_args is None:
+                    raw_args = fn.get("arguments")
+                if isinstance(raw_args, dict):
+                    tc_args = json.dumps(raw_args)
+                elif isinstance(raw_args, str):
+                    tc_args = raw_args
+                else:
+                    tc_args = "{}"
+                tool_calls.append(
+                    self._normalize_memory_save_call(
+                        ToolCall(
+                            id=tc_id if isinstance(tc_id, str) and tc_id else f"call_{i}",
+                            name=tc_name,
+                            arguments=tc_args,
+                        )
+                    )
                 )
-                for i, tc in enumerate(raw_tool_calls)
-            ]
 
             # Append assistant message with tool calls
             messages.append(
@@ -492,43 +695,47 @@ class OrchestratorAgent(ToolUsingAgent):
             )
 
             # Execute each tool (with loop guard check) and append results
-            if self._parallel_tools and len(tool_calls) > 1:
-                # Governance callbacks often wrap stateful policy engines and
-                # are not assumed to be thread-safe. Evaluate them in request
-                # order before dispatching the approved tool work in parallel.
+            has_memory_write = any(
+                self._memory_write_signature(tc) is not None for tc in tool_calls
+            )
+            if self._parallel_tools and len(tool_calls) > 1 and not has_memory_write:
+                # Governance callbacks and LoopGuard maintain non-thread-safe state;
+                # evaluate both in request order before dispatching workers.
                 results_map: dict[int, tuple[ToolCall, ToolResult]] = {}
                 approved_calls: list[ToolCall] = []
                 for tc in tool_calls:
                     denial = self._check_tool_allowed(tc)
-                    if denial is None:
-                        approved_calls.append(tc)
-                    else:
+                    if denial is not None:
                         results_map[id(tc)] = (tc, denial)
-
-                def _exec_tool(tc: ToolCall) -> tuple:
+                        continue
                     if self._loop_guard:
                         verdict = self._loop_guard.check_call(
                             tc.name,
                             tc.arguments,
                         )
                         if verdict.blocked:
-                            return tc, ToolResult(
-                                tool_name=tc.name,
-                                content=f"Loop guard: {verdict.reason}",
-                                success=False,
+                            results_map[id(tc)] = (
+                                tc,
+                                ToolResult(
+                                    tool_name=tc.name,
+                                    content=f"Loop guard: {verdict.reason}",
+                                    success=False,
+                                ),
                             )
-                    return tc, self._executor.execute(tc)
+                            continue
+                    approved_calls.append(tc)
 
                 if approved_calls:
                     with concurrent.futures.ThreadPoolExecutor(
-                        max_workers=len(approved_calls),
+                        max_workers=min(len(approved_calls), 8),
                     ) as pool:
                         futures = {
-                            pool.submit(_exec_tool, tc): tc for tc in approved_calls
+                            pool.submit(self._executor.execute, tc): tc
+                            for tc in approved_calls
                         }
                         for future in concurrent.futures.as_completed(futures):
                             tc_orig = futures[future]
-                            results_map[id(tc_orig)] = future.result()
+                            results_map[id(tc_orig)] = (tc_orig, future.result())
 
                 # Append results in original order
                 for tc in tool_calls:
@@ -544,7 +751,33 @@ class OrchestratorAgent(ToolUsingAgent):
                     )
             else:
                 # Sequential execution
+                duplicate_memory_write = False
                 for tc in tool_calls:
+                    memory_signature = self._memory_write_signature(tc)
+                    if (
+                        memory_signature is not None
+                        and memory_signature in successful_memory_writes
+                    ):
+                        duplicate_memory_write = True
+                        duplicate_result = ToolResult(
+                            tool_name=tc.name,
+                            content=(
+                                "This identical OpenJarvis memory write already "
+                                "succeeded."
+                            ),
+                            success=True,
+                        )
+                        all_tool_results.append(duplicate_result)
+                        messages.append(
+                            Message(
+                                role=Role.TOOL,
+                                content=duplicate_result.content,
+                                tool_call_id=tc.id,
+                                name=tc.name,
+                            )
+                        )
+                        continue
+
                     # Governance hook check before execution
                     denial = self._check_tool_allowed(tc)
                     if denial is not None:
@@ -584,6 +817,8 @@ class OrchestratorAgent(ToolUsingAgent):
 
                     tool_result = self._executor.execute(tc)
                     all_tool_results.append(tool_result)
+                    if tool_result.success and memory_signature is not None:
+                        successful_memory_writes.add(memory_signature)
 
                     # Append tool response message
                     messages.append(
@@ -593,6 +828,14 @@ class OrchestratorAgent(ToolUsingAgent):
                             tool_call_id=tc.id,
                             name=tc.name,
                         )
+                    )
+                if duplicate_memory_write:
+                    self._emit_turn_end(turns=turns)
+                    return self._memory_loop_result(
+                        all_tool_results,
+                        turns=turns,
+                        prompt_tokens=total_prompt_tokens,
+                        completion_tokens=total_completion_tokens,
                     )
 
         # Max turns exceeded

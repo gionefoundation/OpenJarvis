@@ -150,7 +150,9 @@ export function Sidebar() {
               >
                 {deepResearch
                   ? 'Deep Research'
-                  : selectedModel || serverInfo?.model || 'Select model'}
+                  : (selectedModel === 'coding combo' || selectedModel === 'auto' || !selectedModel)
+                    ? 'Auto (Stewpid Smart)'
+                    : selectedModel}
               </span>
               {modelLoading && (
                 <span className="text-[10px] block text-left" style={{ color: 'var(--color-accent)' }}>

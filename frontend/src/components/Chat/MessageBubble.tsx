@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, memo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
 import rehypeKatex from 'rehype-katex';
@@ -109,7 +109,14 @@ function CopyMessageButton({ content }: { content: string }) {
   );
 }
 
-export function MessageBubble({ message, isLive = false }: Props) {
+const REMARK_PLUGINS: any[] = [remarkGfm, remarkMath];
+
+const MARKDOWN_COMPONENTS: Record<string, any> = {
+  ...autoDirComponents,
+  pre: CodeBlockPre,
+};
+
+export const MessageBubble = memo(function MessageBubble({ message, isLive = false }: Props) {
   const isUser = message.role === 'user';
 
   const cleanContent = useMemo(() => stripThinkTags(message.content), [message.content]);
@@ -125,10 +132,12 @@ export function MessageBubble({ message, isLive = false }: Props) {
   }, [message.researchSources]);
 
   const rehypePlugins = useMemo(() => {
-    const base: any[] = [[rehypeHighlight, { detect: true }], rehypeKatex];
+    const base: any[] = isLive
+      ? [rehypeKatex]
+      : [[rehypeHighlight, { detect: true }], rehypeKatex];
     if (sourcesMap.size > 0) base.push([rehypeCitations, { sources: sourcesMap }]);
     return base;
-  }, [sourcesMap]);
+  }, [sourcesMap, isLive]);
 
   if (isUser) {
     return (
@@ -144,6 +153,19 @@ export function MessageBubble({ message, isLive = false }: Props) {
             wordBreak: 'break-word',
           }}
         >
+          {message.images && message.images.length > 0 && (
+            <div className="flex flex-wrap gap-2 mb-2">
+              {message.images.map((src, idx) => (
+                <img
+                  key={idx}
+                  src={src}
+                  alt={`Attachment ${idx + 1}`}
+                  className="max-h-40 rounded-lg object-cover border"
+                  style={{ borderColor: 'rgba(255,255,255,0.2)' }}
+                />
+              ))}
+            </div>
+          )}
           {message.content}
         </div>
       </div>
@@ -177,12 +199,9 @@ export function MessageBubble({ message, isLive = false }: Props) {
       {cleanContent && (
         <div className="prose max-w-none">
           <ReactMarkdown
-            remarkPlugins={[remarkGfm, remarkMath]}
+            remarkPlugins={REMARK_PLUGINS}
             rehypePlugins={rehypePlugins}
-            components={{
-              ...autoDirComponents,
-              pre: CodeBlockPre,
-            }}
+            components={MARKDOWN_COMPONENTS}
           >
             {cleanContent}
           </ReactMarkdown>
@@ -203,4 +222,4 @@ export function MessageBubble({ message, isLive = false }: Props) {
       />
     </div>
   );
-}
+});

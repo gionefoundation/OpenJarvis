@@ -63,3 +63,35 @@ describe('getMemoryStats', () => {
     ]);
   });
 });
+
+describe('searchMemory', () => {
+  it('returns memory search results', async () => {
+    const results = [{ content: 'saved note', score: 0.8, metadata: { source: 'test' } }];
+    fetchMock.mockResolvedValue(new Response(
+      JSON.stringify({ results }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ));
+    const { searchMemory } = await import('./api');
+
+    await expect(searchMemory('saved note', 3)).resolves.toEqual(results);
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/v1/memory/search',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ query: 'saved note', top_k: 3 }),
+      }),
+    );
+  });
+
+  it('surfaces the backend detail when memory search fails', async () => {
+    fetchMock.mockResolvedValue(new Response(
+      JSON.stringify({ detail: 'Memory backend is unavailable' }),
+      { status: 503, headers: { 'Content-Type': 'application/json' } },
+    ));
+    const { searchMemory } = await import('./api');
+
+    await expect(searchMemory('saved note')).rejects.toThrow(
+      'Memory backend is unavailable (HTTP 503)',
+    );
+  });
+});

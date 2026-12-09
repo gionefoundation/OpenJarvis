@@ -198,6 +198,8 @@ class CodeInterpreterTool(BaseTool):
                 [sys.executable, "-I", "-B", "-S", "-c", code],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=self._timeout,
                 env=safe_env,
                 cwd=os.environ.get("OPENJARVIS_CODE_CWD") or None,

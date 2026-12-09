@@ -462,6 +462,17 @@ def create_app(
     async def _shutdown_analytics() -> None:
         stop_analytics(app)
 
+    @app.on_event("shutdown")
+    async def _shutdown_resources() -> None:
+        for attr in ("trace_store", "tts_backend", "engine"):
+            obj = getattr(app.state, attr, None)
+            close_fn = getattr(obj, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    logger.debug("Resource %s close failed", attr, exc_info=True)
+
     # Stop the background memory service cleanly when the server shuts down.
     if memory_service is not None:
 
@@ -482,6 +493,12 @@ def create_app(
     app.include_router(upload_router)
     app.include_router(research_router)
     app.include_router(analytics_router)
+    try:
+        from openjarvis.server.stewpid_routes import stewpid_router
+
+        app.include_router(stewpid_router)
+    except Exception as _stew_exc:
+        logger.debug("Stewpid routes registration skipped: %s", _stew_exc)
     include_all_routes(app)
 
     # Restore SendBlue channel bindings from database on startup

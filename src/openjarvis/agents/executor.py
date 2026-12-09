@@ -671,8 +671,6 @@ class AgentExecutor:
         if pending:
             user_msgs = "\n".join(f"User: {m['content']}" for m in pending)
             input_text = f"{input_text}\n\nNew instructions:\n{user_msgs}"
-            for m in pending:
-                self._manager.mark_message_delivered(m["id"])
             logger.info(
                 "Agent %s: delivering %d pending message(s)",
                 agent["name"],
@@ -763,6 +761,10 @@ class AgentExecutor:
                 result = agent_instance.run(input_text, context=agent_ctx)
         finally:
             resolved_toolkit.close()
+
+        if pending:
+            for m in pending:
+                self._manager.mark_message_delivered(m["id"])
 
         _elapsed = time.time() - _t0
         logger.info(
