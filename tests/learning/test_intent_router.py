@@ -92,7 +92,23 @@ def test_omniroute_model_routing_downgrades_default_coding_combo_for_simple_qa()
 
     code = clf.classify("Fix this Python traceback and refactor routes.py", requested_model="coding combo")
     assert code.intent == "coding"
-    assert select_omniroute_model(code, "coding combo") == "coding combo"
+    assert select_omniroute_model(code, "coding combo") == "codex/gpt-5.6-terra-high"
 
     explicit = clf.classify("What is 2+2?", requested_model="codex/gpt-5.6-terra-high")
     assert select_omniroute_model(explicit, "codex/gpt-5.6-terra-high") == "codex/gpt-5.6-terra-high"
+
+
+def test_hinglish_youtube_verbs_and_empty_query_clarification() -> None:
+    clf = PredictiveIntentClassifier()
+
+    specific = clf.classify("youtube pe hanuman chalisa chalao", requested_model="auto")
+    assert specific.intent == "youtube_play"
+    assert specific.route_mode == "deterministic_fast_path"
+    assert specific.entities.get("query") == "hanuman chalisa"
+
+    for generic in ("browser pe youtube pe gana bajao", "play a song on youtube"):
+        pred = clf.classify(generic, requested_model="auto")
+        assert pred.intent == "youtube_play"
+        assert pred.entities.get("query") == ""
+        assert "empty_query" in pred.uncertainty_reasons
+        assert pred.route_mode != "deterministic_fast_path"

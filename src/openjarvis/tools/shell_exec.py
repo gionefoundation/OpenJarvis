@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import locale
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -267,4 +268,33 @@ class ShellExecTool(BaseTool):
         )
 
 
-__all__ = ["ShellExecTool"]
+_DESTRUCTIVE_CMD_RE = re.compile(
+    r"(?:^|\s|[;&|])(?:rm|del|erase|rmdir|rd|remove-item|ri|format|shutdown|restart-computer|"
+    r"stop-computer|taskkill|reg\s+(?:delete|add)|net\s+user|mkfs|dd|diskpart|bcdedit|cipher\s+/w)\b",
+    re.IGNORECASE,
+)
+_SAFE_READONLY_PREFIX_RE = re.compile(
+    r"^\s*(?:echo|dir|ls|pwd|whoami|hostname|ipconfig|systeminfo|ver|date|time|where|which|"
+    r"type|cat|head|tail|findstr|rg|grep|git\s+(?:status|log|diff|branch|show)|"
+    r"python(?:3)?\s+--version|node\s+--version|uv\s+--version|npm\s+--version|"
+    r"get-date|get-location|get-process|get-service|get-childitem|test-path|get-content)\b",
+    re.IGNORECASE,
+)
+
+
+def is_destructive_command(command: str) -> bool:
+    """Return True if *command* matches known destructive/mutating shell patterns."""
+    return bool(_DESTRUCTIVE_CMD_RE.search(command or ""))
+
+
+def is_safe_readonly_command(command: str) -> bool:
+    """Return True if *command* is a read-only/inspection command with no destructive ops."""
+    cmd = (command or "").strip()
+    if not cmd or is_destructive_command(cmd):
+        return False
+    if any(op in cmd for op in ("&&", "||", ";", ">", ">>")):
+        return False
+    return bool(_SAFE_READONLY_PREFIX_RE.match(cmd))
+
+
+__all__ = ["ShellExecTool", "is_destructive_command", "is_safe_readonly_command"]

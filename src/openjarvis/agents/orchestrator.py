@@ -275,6 +275,89 @@ class OrchestratorAgent(ToolUsingAgent):
         )
 
     # ------------------------------------------------------------------
+    # Closed-loop post-tool verification & SOP learning hooks
+    # ------------------------------------------------------------------
+
+    _MUTATING_VERIFY_TOOLS = frozenset(
+        {
+            "file_write",
+            "apply_patch",
+            "shell_exec",
+            "photo_curate",
+            "brave_open_url",
+            "brave_play_youtube",
+            "brave_youtube_control",
+            "scheduler",
+        }
+    )
+
+    @classmethod
+    def _append_post_tool_verification_nudge(
+        cls,
+        messages: list[Message],
+        batch_results: list[ToolResult],
+    ) -> None:
+        """Append a closed-loop verification nudge after failed or mutating tool calls."""
+        try:
+            if not batch_results:
+                return
+            failed = [tr.tool_name for tr in batch_results if not tr.success]
+            if failed:
+                messages.append(
+                    Message(
+                        role=Role.USER,
+                        content=(
+                            f"[Post-Tool Verification] Tool(s) {', '.join(failed)} failed. "
+                            "Inspect the error, adjust parameters or try an alternative, "
+                            "and verify the outcome before replying."
+                        ),
+                    )
+                )
+                return
+            mutating = [
+                tr.tool_name
+                for tr in batch_results
+                if tr.tool_name in cls._MUTATING_VERIFY_TOOLS
+            ]
+            if mutating:
+                messages.append(
+                    Message(
+                        role=Role.USER,
+                        content=(
+                            f"[Post-Tool Verification] Confirm that {', '.join(mutating)} "
+                            "achieved the expected result based on the tool output before concluding."
+                        ),
+                    )
+                )
+        except Exception:
+            logger.debug("Post-tool verification nudge failed", exc_info=True)
+
+    @staticmethod
+    def _learn_sop_from_trace(
+        user_text: str,
+        executed_trace: list[tuple[ToolCall, ToolResult]],
+    ) -> None:
+        """Non-blocking hook to learn/update an SOP on successful multi-tool completion."""
+        try:
+            if len(executed_trace) < 2:
+                return
+            if not all(tr.success for _, tr in executed_trace):
+                return
+            from openjarvis.learning.sop_engine import get_sop_engine
+
+            trace_calls = [
+                {"name": tc.name, "arguments": tc.arguments}
+                for tc, _ in executed_trace
+            ]
+            get_sop_engine().learn_from_trace(
+                user_text=user_text,
+                tool_calls=trace_calls,
+                success=True,
+            )
+        except Exception:
+            logger.debug("SOP learn_from_trace hook failed", exc_info=True)
+
+    # ------------------------------------------------------------------
     # Structured mode (THOUGHT/TOOL/INPUT/FINAL_ANSWER)
     # ------------------------------------------------------------------
 
@@ -299,6 +382,7 @@ class OrchestratorAgent(ToolUsingAgent):
         messages = self._build_messages(input, context, system_prompt=sys_prompt)
 
         all_tool_results: list[ToolResult] = []
+        executed_trace: list[tuple[ToolCall, ToolResult]] = []
         turns = 0
 
         for _turn in range(self._max_turns):
@@ -314,6 +398,7 @@ class OrchestratorAgent(ToolUsingAgent):
 
             # FINAL_ANSWER -> done
             if parsed["final_answer"]:
+                self._learn_sop_from_trace(input, executed_trace)
                 self._emit_turn_end(turns=turns)
                 return AgentResult(
                     content=parsed["final_answer"],
@@ -354,18 +439,20 @@ class OrchestratorAgent(ToolUsingAgent):
                     else:
                         tool_result = self._executor.execute(tool_call)
                 all_tool_results.append(tool_result)
+                executed_trace.append((tool_call, tool_result))
 
                 if tool_result.success:
                     observation = f"Observation: {tool_result.content}"
                 else:
                     observation = (
                         f"Observation: Tool '{tool_result.tool_name}' failed: "
-                        f"{tool_result.content}"
+                        f"{tool_result.content}. Verify or adjust before FINAL_ANSWER."
                     )
                 messages.append(Message(role=Role.USER, content=observation))
                 continue
 
             # Neither -> treat content as final answer
+            self._learn_sop_from_trace(input, executed_trace)
             self._emit_turn_end(turns=turns)
             return AgentResult(
                 content=content,
@@ -528,6 +615,97 @@ class OrchestratorAgent(ToolUsingAgent):
 
         messages = compact_history_budget(messages)
 
+        # Apply 3-mode execution policy (review | auto | turbo)
+        exec_mode = "auto"
+        if context is not None and isinstance(context.metadata, dict):
+            raw_mode = str(context.metadata.get("execution_mode", "auto")).strip().lower()
+            if raw_mode in {"review", "auto", "turbo"}:
+                exec_mode = raw_mode
+        if exec_mode == "turbo":
+            policy_note = (
+                "\n\n[Execution Policy: TURBO] Command execution (shell_exec) and "
+                "non-destructive tools are authorized without confirmation. Execute "
+                "requested commands directly."
+            )
+            if messages and messages[0].role == Role.SYSTEM and isinstance(messages[0].content, str):
+                messages[0] = Message(
+                    role=Role.SYSTEM,
+                    content=messages[0].content + policy_note,
+                    metadata=messages[0].metadata,
+                )
+            else:
+                messages.insert(0, Message(role=Role.SYSTEM, content=policy_note.strip()))
+        elif exec_mode == "review":
+            policy_note = (
+                "\n\n[Execution Policy: REVIEW] Require explicit user confirmation "
+                "before running shell_exec or mutating commands."
+            )
+            if messages and messages[0].role == Role.SYSTEM and isinstance(messages[0].content, str):
+                messages[0] = Message(
+                    role=Role.SYSTEM,
+                    content=messages[0].content + policy_note,
+                    metadata=messages[0].metadata,
+                )
+
+        _orig_interactive = getattr(self._executor, "_interactive", False)
+        _orig_confirm_cb = getattr(self._executor, "_confirm_callback", None)
+        _patched_confirm = False
+        if self._executor is not None and _orig_confirm_cb is None:
+            def _policy_confirm(prompt: str) -> bool:
+                if exec_mode == "turbo":
+                    return True
+                if exec_mode == "review":
+                    return False
+                # auto mode: allow safe read-only shell commands; deny destructive ones
+                if "'shell_exec'" in prompt:
+                    import ast
+                    from openjarvis.tools.shell_exec import (
+                        is_destructive_command,
+                        is_safe_readonly_command,
+                    )
+                    cmd = ""
+                    marker = "with args "
+                    idx = prompt.find(marker)
+                    if idx != -1:
+                        raw_dict = prompt[idx + len(marker):].rstrip("?")
+                        try:
+                            parsed = ast.literal_eval(raw_dict)
+                            if isinstance(parsed, dict):
+                                cmd = str(parsed.get("command", ""))
+                        except Exception:
+                            cmd = raw_dict
+                    return is_safe_readonly_command(cmd) and not is_destructive_command(cmd)
+                return True
+
+            self._executor._interactive = True
+            self._executor._confirm_callback = _policy_confirm
+            _patched_confirm = True
+
+        try:
+            return self._run_function_calling_loop(
+                input=input,
+                context=context,
+                messages=messages,
+                compact_history_budget=compact_history_budget,
+                TokenAuditRecord=TokenAuditRecord,
+                analyze_message_tokens=analyze_message_tokens,
+            )
+        finally:
+            if _patched_confirm:
+                self._executor._interactive = _orig_interactive
+                self._executor._confirm_callback = _orig_confirm_cb
+
+    def _run_function_calling_loop(
+        self,
+        *,
+        input: str,
+        context: Optional[AgentContext],
+        messages: list[Message],
+        compact_history_budget: Any,
+        TokenAuditRecord: Any,
+        analyze_message_tokens: Any,
+    ) -> AgentResult:
+
         # Scope/filter OpenAI tool schemas when caller passes allowed_tool_names
         allowed_tool_names = None
         if context is not None and isinstance(context.metadata, dict):
@@ -545,6 +723,7 @@ class OrchestratorAgent(ToolUsingAgent):
             openai_tools = all_openai_tools
 
         all_tool_results: list[ToolResult] = []
+        executed_trace: list[tuple[ToolCall, ToolResult]] = []
         successful_memory_writes: set[str] = set()
         turns = 0
         total_prompt_tokens = 0
@@ -615,6 +794,34 @@ class OrchestratorAgent(ToolUsingAgent):
             content = result.get("content", "")
             raw_tool_calls = result.get("tool_calls", [])
 
+            # Fallback: some gateway models emit {"action": "<tool>", "action_input": ...}
+            # as inline JSON text instead of structured tool_calls; execute it if valid.
+            if not raw_tool_calls and openai_tools and isinstance(content, str) and '"action"' in content:
+                allowed_fn_names = {
+                    (td.get("function") or {}).get("name") for td in openai_tools
+                }
+                m_json = re.search(
+                    r'\{\s*"action"\s*:\s*"([^"]+)"\s*,\s*"action_input"\s*:\s*(\{.*?\}|"[^"]*")\s*\}',
+                    content,
+                    re.DOTALL,
+                )
+                if m_json and m_json.group(1) in allowed_fn_names:
+                    raw_args = m_json.group(2)
+                    if raw_args.startswith('"'):
+                        try:
+                            raw_args = json.loads(raw_args)
+                        except Exception:
+                            raw_args = "{}"
+                    if not isinstance(raw_args, str):
+                        raw_args = json.dumps(raw_args)
+                    raw_tool_calls = [
+                        {
+                            "id": f"call_fallback_{turns}",
+                            "name": m_json.group(1),
+                            "arguments": raw_args or "{}",
+                        }
+                    ]
+
             # A cancellation that arrived during model generation must stop
             # before executing any tool requested by that now-abandoned turn.
             if request_cancelled():
@@ -630,6 +837,7 @@ class OrchestratorAgent(ToolUsingAgent):
                         total_prompt_tokens += int(cont_usage.get("prompt_tokens", 0) or 0)
                         total_completion_tokens += int(cont_usage.get("completion_tokens", 0) or 0)
                 content = self._strip_think_tags(content)
+                self._learn_sop_from_trace(input, executed_trace)
                 self._emit_turn_end(turns=turns, content_length=len(content))
                 audit_rec = TokenAuditRecord(
                     request_id=str(req_id),
@@ -738,9 +946,12 @@ class OrchestratorAgent(ToolUsingAgent):
                             results_map[id(tc_orig)] = (tc_orig, future.result())
 
                 # Append results in original order
+                batch_results: list[ToolResult] = []
                 for tc in tool_calls:
                     _, tool_result = results_map[id(tc)]
                     all_tool_results.append(tool_result)
+                    executed_trace.append((tc, tool_result))
+                    batch_results.append(tool_result)
                     messages.append(
                         Message(
                             role=Role.TOOL,
@@ -749,9 +960,11 @@ class OrchestratorAgent(ToolUsingAgent):
                             name=tc.name,
                         )
                     )
+                self._append_post_tool_verification_nudge(messages, batch_results)
             else:
                 # Sequential execution
                 duplicate_memory_write = False
+                batch_results = []
                 for tc in tool_calls:
                     memory_signature = self._memory_write_signature(tc)
                     if (
@@ -817,6 +1030,8 @@ class OrchestratorAgent(ToolUsingAgent):
 
                     tool_result = self._executor.execute(tc)
                     all_tool_results.append(tool_result)
+                    executed_trace.append((tc, tool_result))
+                    batch_results.append(tool_result)
                     if tool_result.success and memory_signature is not None:
                         successful_memory_writes.add(memory_signature)
 
@@ -837,6 +1052,7 @@ class OrchestratorAgent(ToolUsingAgent):
                         prompt_tokens=total_prompt_tokens,
                         completion_tokens=total_completion_tokens,
                     )
+                self._append_post_tool_verification_nudge(messages, batch_results)
 
         # Max turns exceeded
         final_content = self._strip_think_tags(content) if content else ""

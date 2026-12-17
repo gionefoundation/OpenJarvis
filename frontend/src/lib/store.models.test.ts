@@ -61,4 +61,17 @@ describe('setModels', () => {
 
     expect(useAppStore.getState().selectedModel).toBe('qwen3.5:4b');
   });
+
+  it('defaults to "auto" when available and migrates legacy auto aliases', async () => {
+    const { useAppStore } = await import('./store');
+    useAppStore.getState().setSelectedModel('auto/llama');
+
+    useAppStore.getState().setModels([
+      model('auto/llama'),
+      model('auto'),
+      model('qwen3.5:4b'),
+    ]);
+
+    expect(useAppStore.getState().selectedModel).toBe('auto');
+  });
 });

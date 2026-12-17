@@ -1,6 +1,5 @@
 import { Volume2, Square } from 'lucide-react';
 import { useTts } from '../../hooks/useTts';
-import { useAppStore } from '../../lib/store';
 
 interface Props {
   messageId: string;
@@ -9,10 +8,9 @@ interface Props {
 
 /** Reads one assistant message aloud through the server's TTS backend. */
 export function SpeakMessageButton({ messageId, content }: Props) {
-  const voiceOutputEnabled = useAppStore((s) => s.settings.voiceOutputEnabled);
   const { speak, stop, speakingId, available, state, error, errorId } = useTts();
 
-  if (!voiceOutputEnabled || !available) return null;
+  if (!available) return null;
 
   // Playback is global, so this button reflects the shared utterance only when
   // that utterance is this message.
@@ -24,7 +22,7 @@ export function SpeakMessageButton({ messageId, content }: Props) {
     <>
       <button
         onClick={() => (busy ? stop() : speak(messageId, content))}
-        className="p-1 rounded opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+        className="p-1 rounded opacity-70 group-hover:opacity-100 transition-opacity cursor-pointer"
         style={{
           color: busy ? 'var(--color-accent)' : 'var(--color-text-tertiary)',
           opacity: busy ? 1 : undefined,

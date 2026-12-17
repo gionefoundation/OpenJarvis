@@ -57,7 +57,7 @@ _NEW_TAB_RE = re.compile(r"\b(?:new\s+tab|naye\s+tab|naya\s+tab|separate\s+tab)\
 
 _YT_WORD_RE = re.compile(r"\b(?:youtube|yt)\b", re.IGNORECASE)
 _YT_PLAY_VERBS_RE = re.compile(
-    r"(?:\b(?:play|chala(?:\s+do|\s+de)?|baja(?:\s+do|\s+de)?|sunao|lagao|laga\s+do|start\s+playing)\b|\bplay(?=[a-z]{3,}))",
+    r"(?:\b(?:play|chala(?:o|\s+do|\s+de)?|baja(?:o|\s+do|\s+de)?|sunao|lagao|laga\s+do|start\s+playing)\b|\bplay(?=[a-z]{3,}))",
     re.IGNORECASE,
 )
 _YT_MEDIA_HINT_RE = re.compile(
@@ -105,28 +105,50 @@ _FILE_OP_RE = re.compile(
 )
 _GUI_OP_RE = re.compile(
     r"\b(?:click|screenshot|screen|snapshot|scroll|type\s+on|window|app|notepad|calculator|"
-    r"hotkey|shortcut|minimize|maximize)\b",
+    r"hotkey|shortcut|minimize|maximize|computer\s+use|mcp(?:\s+tools?)?|desktop\s+control)\b",
     re.IGNORECASE,
 )
 _WEB_RESEARCH_RE = re.compile(
     r"\b(?:search\s+(?:the\s+)?web|latest\s+news|current\s+price|weather|research\s+about|look\s+up)\b",
     re.IGNORECASE,
 )
+_PHOTO_CURATE_RE = re.compile(
+    r"\b(?:photo_curate|curate\s+photos?|photo\s+curation|blurry\s+photos?|duplicate\s+photos?|"
+    r"best\s+shots?|gallery\s+cleanup|sort\s+photos?|cull\s+photos?)\b",
+    re.IGNORECASE,
+)
+_SHELL_EXEC_RE = re.compile(
+    r"\b(?:shell_exec|powershell|run\s+(?:a\s+)?(?:shell|command|cmd|bash)|execute\s+command|"
+    r"terminal\s+command|ipconfig|disk\s+space|systeminfo|running\s+processes|"
+    r"scan\s+(?:my\s+)?(?:pc|computer|system|disk|desktop)|(?:pc|system)\s+scan|check\s+(?:my\s+)?pc)\b",
+    re.IGNORECASE,
+)
+_SCHEDULER_RE = re.compile(
+    r"\b(?:schedule_task|list_scheduled_tasks|pause_scheduled_task|resume_scheduled_task|"
+    r"cancel_scheduled_task|schedule\s+(?:a\s+)?task|cron\s+job|scheduled\s+tasks?|"
+    r"remind\s+me\s+(?:every|at)|recurring\s+task)\b",
+    re.IGNORECASE,
+)
+_SUBAGENT_RE = re.compile(
+    r"\b(?:agent_spawn|agent_send|agent_list|agent_kill|spawn\s+(?:a\s+)?(?:sub-?agent|agent)|"
+    r"sub-?agent|delegate\s+to\s+agent|list\s+sub-?agents)\b",
+    re.IGNORECASE,
+)
 
 # Clean query extraction prefixes/suffixes for youtube_play
 _YT_AFTER_PLAY_RE = re.compile(
-    r"(?:.*\b(?:and|aur|then)\s+)?\b(?:play|chala\s+do|chala\s+de|chala|baja\s+do|baja\s+de|baja|sunao|laga\s+do|lagao)\s*(.+)$",
+    r"(?:.*\b(?:and|aur|then)\s+)?\b(?:play|chala(?:o|\s+do|\s+de)?|baja(?:o|\s+do|\s+de)?|sunao|laga\s+do|lagao)\s*(.+)$",
     re.IGNORECASE,
 )
 _YT_STRIP_PREFIX_RE = re.compile(
-    r"^\s*(?:hey\s+(?:stewpid|jarvis)[,\s]*|please\s+|bhai\s+|can\s+you\s+|could\s+you\s+)*"
-    r"(?:on\s+youtube\s+|in\s+brave\s+|youtube\s+pe\s+|youtube\s+par\s+)*"
-    r"(?:play|chala\s+do|chala\s+de|chala|baja\s+do|baja\s+de|baja|sunao|laga\s+do|lagao|search\s+and\s+play)\s*",
+    r"^\s*(?:hey\s+(?:stewpid|jarvis)[,\s]*|please\s+|bhai\s+|can\s+you\s+|could\s+you\s+|"
+    r"on\s+youtube\s+|in\s+brave\s+|in\s+browser\s+|browser\s+pe\s+|browser\s+par\s+|youtube\s+pe\s+|youtube\s+par\s+|"
+    r"(?:play|chala(?:o|\s+do|\s+de)?|baja(?:o|\s+do|\s+de)?|sunao|laga\s+do|lagao|search\s+and\s+play)\b\s*)+",
     re.IGNORECASE,
 )
 _YT_STRIP_SUFFIX_RE = re.compile(
-    r"\s+(?:on\s+youtube|in\s+youtube|on\s+brave|in\s+brave|youtube\s+pe|youtube\s+par|"
-    r"in\s+(?:stewpid|gyan)\s+profile|in\s+new\s+tab|please|bhai|song\s+on\s+youtube)\s*$",
+    r"\s+(?:on\s+youtube|in\s+youtube|on\s+brave|in\s+brave|in\s+browser|browser\s+pe|browser\s+par|youtube\s+pe|youtube\s+par|"
+    r"in\s+(?:stewpid|gyan)\s+profile|in\s+new\s+tab|please|bhai|song\s+on\s+youtube|chala(?:o|\s+do|\s+de)?|baja(?:o|\s+do|\s+de)?|sunao|lagao)\s*$",
     re.IGNORECASE,
 )
 
@@ -165,7 +187,7 @@ def _extract_youtube_query(text: str) -> str:
     m_compound = _YT_AFTER_PLAY_RE.search(q)
     if m_compound and ("youtube.com" in q.lower() or re.search(r"\b(?:open|iopen|brave|profile)\b", q, re.IGNORECASE)):
         q = m_compound.group(1).strip()
-    for _ in range(3):
+    for _ in range(4):
         prev = q
         q = _YT_STRIP_PREFIX_RE.sub("", q).strip()
         q = _YT_STRIP_SUFFIX_RE.sub("", q).strip()
@@ -175,7 +197,11 @@ def _extract_youtube_query(text: str) -> str:
     cleaned = re.sub(r"\s+(?:on\s+youtube|in\s+brave|youtube)\b.*$", "", q, flags=re.IGNORECASE).strip()
     if len(cleaned) >= 2:
         q = cleaned
-    return q.strip(" \"'")
+    q = q.strip(" \"'")
+    # Generic filler phrases with no actual song/video name should trigger SOP clarification
+    if q.lower() in {"a", "an", "any", "some", "koi", "song", "a song", "any song", "gana", "gaana", "koi gana", "koi gaana", "music", "video", "a video"}:
+        return ""
+    return q
 
 
 def _extract_youtube_control(text: str) -> Optional[str]:
@@ -243,6 +269,10 @@ class PredictiveIntentClassifier:
             "coding": -2.5,
             "reasoning": -3.0,
             "agent_tools": -2.2,
+            "photo_curate": -3.5,
+            "shell_exec": -3.5,
+            "scheduler": -3.5,
+            "subagent": -3.5,
             "simple_qa": -0.5,
         }
 
@@ -294,6 +324,14 @@ class PredictiveIntentClassifier:
             logits["reasoning"] += 6.2
         if _FILE_OP_RE.search(raw) or _GUI_OP_RE.search(raw) or _WEB_RESEARCH_RE.search(raw):
             logits["agent_tools"] += 6.4
+        if _PHOTO_CURATE_RE.search(raw):
+            logits["photo_curate"] += 8.6
+        if _SHELL_EXEC_RE.search(raw):
+            logits["shell_exec"] += 8.6
+        if _SCHEDULER_RE.search(raw):
+            logits["scheduler"] += 8.6
+        if _SUBAGENT_RE.search(raw):
+            logits["subagent"] += 8.6
 
         # 5. Simple short QA boost when no tool/coding markers fired
         if len(raw) <= 120 and coding_hits == 0 and not _FILE_OP_RE.search(raw) and not _GUI_OP_RE.search(raw):
@@ -346,7 +384,7 @@ class PredictiveIntentClassifier:
         elif top_intent == "reasoning":
             route_mode = "reasoning_llm"
             rec_model = requested_model or "coding combo"
-        elif top_intent == "agent_tools":
+        elif top_intent in {"agent_tools", "photo_curate", "shell_exec", "scheduler", "subagent"}:
             route_mode = "agent_tools"
             rec_model = "fast-completion" if len(raw) < 120 else (requested_model or "coding combo")
         else:
@@ -378,16 +416,19 @@ def select_omniroute_model(
     """
     req = (requested_model or "").strip()
     req_lower = req.lower()
-    auto_replaceable = req_lower in {"", "auto", "coding combo"}
+    auto_replaceable = req_lower in {"", "auto", "coding combo"} or req_lower.startswith("auto/")
     if not auto_replaceable:
         return req
-    if prediction.route_mode == "fast_llm":
+    if prediction.route_mode in {"fast_llm", "deterministic_fast_path"}:
         return "fast-completion"
-    if prediction.route_mode == "agent_tools" and prediction.intent == "agent_tools":
-        # Simple tool dispatch works cleanly on fast-completion; complex multi-tool stays on coding combo
+    if prediction.route_mode in {"coding_llm", "reasoning_llm"}:
+        return "codex/gpt-5.6-terra-high"
+    if prediction.route_mode == "agent_tools":
+        # Simple tool dispatch works cleanly on fast-completion; complex multi-tool uses coding model
         if "multi_step" not in prediction.uncertainty_reasons and "long_prompt" not in prediction.uncertainty_reasons:
             return "fast-completion"
-    return req or prediction.recommended_model
+        return "codex/gpt-5.6-terra-high"
+    return "fast-completion"
 
 
 __all__ = [

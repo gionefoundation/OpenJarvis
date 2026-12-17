@@ -13,18 +13,19 @@ from openjarvis.speech.tts import TTSBackend, TTSResult
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ENGLISH_VOICE = "en-IN-PrabhatNeural"
-DEFAULT_HINGLISH_VOICE = "hi-IN-MadhurNeural"
+DEFAULT_ENGLISH_VOICE = "en-IN-NeerjaNeural"
+DEFAULT_HINGLISH_VOICE = "hi-IN-SwaraNeural"
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
 _HINGLISH_WORDS_RE = re.compile(
     r"\b("
-    r"bhai|kya|hai|hain|nahi|nhi|na|karo|kar|kaha|rha|raha|rahi|rahe|"
-    r"mein|toh|aur|yaar|aaj|abhi|tum|aap|mere|mera|meri|tera|teri|"
-    r"khula|khul|btao|batao|samjho|chahiye|dekho|suno|sunno|acha|accha|"
-    r"theek|thik|haan|han|koi|kuch|kaise|kaun|kyu|kyun|kyunki|gaya|gayi|"
-    r"liye|wala|wali|wale|jaldi|shuru|chal|chala|baat|kaam|sab|karde|kardo|"
-    r"hogaya|hoga|hogi|dekh|bhej|bol|sun|pata|lag|jao|aao|karna|karne"
+    r"namaste|bhai|dost|ji|kya|hai|hain|hoon|hu|nahi|nhi|na|karo|kar|kaha|"
+    r"rha|raha|rahi|rahe|main|mein|toh|aur|yaar|aaj|abhi|tum|aap|mere|mera|"
+    r"meri|tera|teri|khula|khul|btao|batao|bata|samjho|samajh|chahiye|dekho|"
+    r"suno|sunno|acha|accha|achha|theek|thik|bilkul|haan|han|koi|kuch|kaise|"
+    r"kaisa|kaisi|kaun|kyu|kyun|kyunki|gaya|gayi|liye|wala|wali|wale|jaldi|"
+    r"shuru|chal|chala|baat|kaam|sab|karde|kardo|hogaya|hoga|hogi|dekh|bhej|"
+    r"bol|sun|pata|lag|jao|aao|karna|karne|shukriya|dhanyavaad"
     r")\b",
     re.IGNORECASE,
 )
@@ -113,11 +114,11 @@ class EdgeTTSBackend(TTSBackend):
     def available_voices(self) -> List[str]:
         return [
             "auto",
-            "hi-IN-MadhurNeural",
             "hi-IN-SwaraNeural",
-            "en-IN-PrabhatNeural",
             "en-IN-NeerjaExpressiveNeural",
             "en-IN-NeerjaNeural",
+            "hi-IN-MadhurNeural",
+            "en-IN-PrabhatNeural",
         ]
 
     def health(self) -> bool:

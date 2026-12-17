@@ -113,6 +113,40 @@ export const authHeaders = (
   return key ? { ...extra, Authorization: `Bearer ${key}` } : { ...extra };
 };
 
+export type ExecutionMode = 'review' | 'auto' | 'turbo';
+export const EXECUTION_MODE_STORAGE_KEY = 'stewpid-execution-mode';
+export const EXECUTION_MODE_HEADER = 'X-Stewpid-Execution-Mode';
+
+export function isValidExecutionMode(value: unknown): value is ExecutionMode {
+  return value === 'review' || value === 'auto' || value === 'turbo';
+}
+
+export function getExecutionMode(): ExecutionMode {
+  try {
+    const raw = localStorage.getItem(EXECUTION_MODE_STORAGE_KEY);
+    if (isValidExecutionMode(raw)) return raw;
+  } catch {
+    // Ignore storage access errors in non-browser/private contexts.
+  }
+  return 'auto';
+}
+
+export function executionModeHeaders(): Record<string, string> {
+  return { [EXECUTION_MODE_HEADER]: getExecutionMode() };
+}
+
+export async function syncExecutionMode(mode: ExecutionMode): Promise<void> {
+  try {
+    await apiFetch('/v1/execution-mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode }),
+    });
+  } catch {
+    // Best-effort sync; backend may be offline or on an older version.
+  }
+}
+
 // Centralized fetch for the local server: prepends getBase() and injects the
 // Bearer auth header (when a key is set) on every call. Using this everywhere
 // guarantees no /v1 or /api request is sent without auth — the bug in #266 was
@@ -280,8 +314,14 @@ export async function deleteModel(modelName: string): Promise<void> {
 const _CLOUD_PREFIXES = ['gpt-', 'o1-', 'o3-', 'o4-', 'claude-', 'gemini-', 'openrouter/'];
 
 export async function preloadModel(modelName: string, owner?: string): Promise<void> {
-  // Cloud models don't need Ollama preloading
-  if (owner === 'litellm' || _CLOUD_PREFIXES.some(p => modelName.startsWith(p))) {
+  // Cloud models and virtual auto-routing aliases don't need Ollama preloading
+  if (
+    modelName === 'auto' ||
+    modelName.startsWith('auto/') ||
+    modelName === 'coding combo' ||
+    owner === 'litellm' ||
+    _CLOUD_PREFIXES.some(p => modelName.startsWith(p))
+  ) {
     return;
   }
   // Trigger Ollama to load the model into memory (empty prompt, no generation).
@@ -1290,3 +1330,38 @@ export async function setInferenceSource(
 export const stageInferenceSource = (
   src: InferenceSource & { apiKey?: string },
 ): Promise<void> => setInferenceSource(src, { pending: true });
+
+// ---------------------------------------------------------------------------
+// File / Document Upload
+// ---------------------------------------------------------------------------
+
+export interface UploadIngestResult {
+  chunks_added: number;
+  source: string;
+}
+
+/** Upload document files (.txt, .md, .csv, .pdf, .docx) to the knowledge store. */
+export async function uploadConnectorFiles(
+  files: File[],
+  title?: string,
+): Promise<UploadIngestResult> {
+  if (files.length === 0) {
+    throw new Error('No files selected');
+  }
+  const formData = new FormData();
+  for (const file of files) {
+    formData.append('files', file);
+  }
+  if (title && title.trim()) {
+    formData.append('title', title.trim());
+  }
+  const res = await apiFetch('/v1/connectors/upload/ingest/files', {
+    method: 'POST',
+    body: formData,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err?.detail || `Upload failed: ${res.status}`);
+  }
+  return res.json();
+}

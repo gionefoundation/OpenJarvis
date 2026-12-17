@@ -168,7 +168,7 @@ class GuardrailsEngine(InferenceEngine):
         if self._scan_input:
             processed = list(messages)
             for i, msg in enumerate(processed):
-                if msg.content:
+                if isinstance(msg.content, str) and msg.content:
                     result = self._scan_text(msg.content)
                     if not result.clean:
                         processed[i] = Message(
@@ -178,6 +178,29 @@ class GuardrailsEngine(InferenceEngine):
                                 result,
                                 "input",
                             ),
+                            name=msg.name,
+                            tool_calls=msg.tool_calls,
+                            tool_call_id=msg.tool_call_id,
+                            metadata=msg.metadata,
+                            images=msg.images,
+                        )
+                elif isinstance(msg.content, list):
+                    changed = False
+                    new_parts = []
+                    for part in msg.content:
+                        if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
+                            res = self._scan_text(part["text"])
+                            if not res.clean:
+                                new_part = dict(part)
+                                new_part["text"] = self._handle_findings(part["text"], res, "input")
+                                new_parts.append(new_part)
+                                changed = True
+                                continue
+                        new_parts.append(part)
+                    if changed:
+                        processed[i] = Message(
+                            role=msg.role,
+                            content=new_parts,
                             name=msg.name,
                             tool_calls=msg.tool_calls,
                             tool_call_id=msg.tool_call_id,

@@ -185,6 +185,9 @@ export function PermissionCenterModal({
       style={{ background: 'rgba(0,0,0,0.55)', backdropFilter: 'blur(4px)' }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Stewpid Permission & Connection Centre"
         className="w-full max-w-2xl rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[85vh]"
         style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)' }}
       >
@@ -204,7 +207,10 @@ export function PermissionCenterModal({
             </span>
           </div>
           <button
+            type="button"
             onClick={onClose}
+            aria-label="Close"
+            title="Close"
             className="p-1 rounded-lg cursor-pointer"
             style={{ color: 'var(--color-text-tertiary)' }}
           >

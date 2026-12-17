@@ -272,10 +272,11 @@ async def try_execute_fast_path(
             from openjarvis.server.routes import _record_completed_exchange
 
             _record_completed_exchange(
-                request,
-                session_id=session_id,
-                user_text=user_text,
-                assistant_text=reply_text,
+                getattr(request.app.state, "memory_service", None),
+                user_text,
+                reply_text,
+                bus=getattr(request.app.state, "bus", None),
+                source="server.fast_path",
             )
         except Exception:
             pass

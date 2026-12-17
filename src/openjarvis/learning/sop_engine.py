@@ -13,6 +13,7 @@ a workflow is unknown, ambiguous, or fails.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -22,7 +23,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from openjarvis.core.paths import get_config_dir
 
@@ -353,6 +354,138 @@ class SOPEngine:
                 (sc, fc, conf, now, row["id"]),
             )
             conn.commit()
+
+    def list_sops(self) -> List[Dict[str, Any]]:
+        """Return all stored SOP workflows as JSON-serializable dicts."""
+        return [
+            {
+                "id": w.id,
+                "name": w.name,
+                "intent": w.intent,
+                "trigger_regex": w.trigger_regex,
+                "parameters": w.parameters,
+                "actions": w.actions,
+                "preconditions": w.preconditions,
+                "postconditions": w.postconditions,
+                "success_count": w.success_count,
+                "failure_count": w.failure_count,
+                "confidence": round(w.success_rate, 4),
+            }
+            for w in self.list_workflows()
+        ]
+
+    def delete_sop(self, name_or_id: str) -> bool:
+        """Delete a stored SOP workflow by name or id. Returns True if deleted."""
+        key = str(name_or_id or "").strip()
+        if not key:
+            return False
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM sop_workflows WHERE name=? OR id=?",
+                (key, key),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def learn_from_trace(
+        self,
+        user_text: str,
+        tool_calls: Sequence[Any],
+        success: bool = True,
+    ) -> Optional[str]:
+        """Learn or reinforce a parameterized SOP from a successful multi-step tool trace."""
+        if not success or not tool_calls:
+            return None
+
+        normalized_steps: List[tuple[str, Dict[str, Any]]] = []
+        for item in tool_calls:
+            if isinstance(item, dict):
+                t_name = str(item.get("name") or item.get("tool") or item.get("tool_name") or "").strip()
+                raw_args = item.get("arguments")
+                if raw_args is None:
+                    raw_args = item.get("args", {})
+            else:
+                t_name = str(
+                    getattr(item, "name", None) or getattr(item, "tool_name", None) or ""
+                ).strip()
+                raw_args = getattr(item, "arguments", None)
+                if raw_args is None:
+                    raw_args = getattr(item, "args", {})
+
+            if not t_name:
+                continue
+
+            if isinstance(raw_args, str):
+                try:
+                    parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                except Exception:
+                    parsed_args = {}
+            elif isinstance(raw_args, dict):
+                parsed_args = dict(raw_args)
+            else:
+                parsed_args = {}
+
+            normalized_steps.append((t_name, parsed_args))
+
+        if len(normalized_steps) < 2:
+            return None
+
+        parameters: List[str] = []
+        seen_param_vals: Dict[str, str] = {}
+        actions: List[Dict[str, Any]] = []
+        tool_names: List[str] = []
+
+        for idx, (t_name, args_dict) in enumerate(normalized_steps):
+            tool_names.append(t_name)
+            param_args: Dict[str, Any] = {}
+            for k, v in args_dict.items():
+                if isinstance(v, (str, int, float)) and not isinstance(v, bool) and str(v).strip():
+                    val_str = str(v)
+                    slot = k if (k not in seen_param_vals or seen_param_vals[k] == val_str) else f"{k}_{idx}"
+                    seen_param_vals[slot] = val_str
+                    if slot not in parameters:
+                        parameters.append(slot)
+                    param_args[k] = f"{{{slot}}}"
+                else:
+                    param_args[k] = v
+            actions.append({"tool": t_name, "args": param_args})
+
+        slug_parts = [re.sub(r"[^a-z0-9]+", "_", t.lower()).strip("_") for t in tool_names[:4]]
+        base_intent = "learned_" + "_".join(p for p in slug_parts if p)
+        if len(tool_names) > 4 or len(base_intent) > 64:
+            digest = hashlib.sha1("->".join(tool_names).encode("utf-8")).hexdigest()[:6]
+            base_intent = f"{base_intent[:57]}_{digest}"
+
+        stopwords = {
+            "the", "and", "for", "with", "this", "that", "from", "into",
+            "please", "can", "you", "all", "are", "was", "have", "has",
+            "had", "will", "would", "could", "should", "what", "when",
+            "where", "how", "karo", "kar", "hai", "mein", "pe", "ko",
+        }
+        tokens = re.findall(r"[a-z0-9_]{3,}", (user_text or "").lower())
+        keywords: List[str] = []
+        for tok in tokens:
+            if tok not in stopwords and tok not in keywords:
+                keywords.append(tok)
+            if len(keywords) >= 6:
+                break
+
+        if keywords:
+            trigger_regex = r"\b(?:" + "|".join(re.escape(w) for w in keywords) + r")\b"
+        elif (user_text or "").strip():
+            trigger_regex = re.escape(user_text.strip()[:40])
+        else:
+            trigger_regex = re.escape(base_intent)
+
+        return self.learn_workflow(
+            name=base_intent,
+            intent=base_intent,
+            trigger_regex=trigger_regex,
+            parameters=parameters,
+            actions=actions,
+            preconditions=[],
+            postconditions=["all_steps_succeeded"],
+        )
 
 
 _GLOBAL_SOP_ENGINE: Optional[SOPEngine] = None

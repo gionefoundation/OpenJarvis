@@ -52,4 +52,15 @@ describe('message text direction', () => {
     expect(html).toContain('<td dir="auto">محتوى</td>');
     expect(html).toContain('<td dir="auto">English</td>');
   });
+
+  it('renders file attachment badges on user messages', () => {
+    const html = render({
+      role: 'user',
+      content: 'Analyze this log',
+      attachments: [{ name: 'server.log', kind: 'text', content: 'ERR' }],
+    });
+
+    expect(html).toContain('server.log');
+    expect(html).toContain('Analyze this log');
+  });
 });

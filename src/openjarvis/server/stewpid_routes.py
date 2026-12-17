@@ -7,10 +7,13 @@ import base64
 import io
 import json
 import sys
+import threading
 import urllib.request
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, HTTPException, Request
+
+from openjarvis.core.config import DEFAULT_CONFIG_DIR
 
 from openjarvis.learning.sop_engine import get_sop_engine
 from openjarvis.memory.personal_memory import get_personal_memory_store
@@ -148,6 +151,20 @@ async def add_stewpid_memory(request: Request):
 
 # ---- SOP Workflows ----
 
+@stewpid_router.get("/v1/sops")
+async def list_sops():
+    sops = get_sop_engine().list_sops()
+    return {"sops": sops, "workflows": sops, "count": len(sops)}
+
+
+@stewpid_router.delete("/v1/sops/{name}")
+async def delete_sop(name: str):
+    deleted = get_sop_engine().delete_sop(name)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"SOP '{name}' not found")
+    return {"deleted": True, "name": name}
+
+
 @stewpid_router.get("/v1/stewpid/sops")
 async def list_stewpid_sops():
     wfs = get_sop_engine().list_workflows()
@@ -232,4 +249,124 @@ async def capture_screen():
     return await asyncio.to_thread(_grab)
 
 
-__all__ = ["stewpid_router"]
+# ---- Execution Policy Mode (review | auto | turbo) ----
+
+VALID_EXECUTION_MODES = ("review", "auto", "turbo")
+_EXEC_MODE_LOCK = threading.Lock()
+_EXEC_MODE_FILE = DEFAULT_CONFIG_DIR / "execution_mode.json"
+
+
+def get_execution_mode() -> str:
+    """Return persisted Stewpid execution mode (default: 'auto')."""
+    with _EXEC_MODE_LOCK:
+        try:
+            if _EXEC_MODE_FILE.exists():
+                data = json.loads(_EXEC_MODE_FILE.read_text(encoding="utf-8"))
+                mode = str(data.get("mode", "auto")).strip().lower()
+                if mode in VALID_EXECUTION_MODES:
+                    return mode
+        except Exception:
+            pass
+        return "auto"
+
+
+def set_execution_mode(mode: str) -> str:
+    """Validate and persist Stewpid execution mode."""
+    normalized = str(mode or "").strip().lower()
+    if normalized not in VALID_EXECUTION_MODES:
+        raise ValueError(f"Invalid execution mode {mode!r}; expected one of {VALID_EXECUTION_MODES}")
+    with _EXEC_MODE_LOCK:
+        _EXEC_MODE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _EXEC_MODE_FILE.write_text(json.dumps({"mode": normalized}), encoding="utf-8")
+    return normalized
+
+
+@stewpid_router.get("/v1/execution-mode")
+async def api_get_execution_mode():
+    return {"mode": get_execution_mode(), "valid_modes": list(VALID_EXECUTION_MODES)}
+
+
+@stewpid_router.post("/v1/execution-mode")
+async def api_set_execution_mode(request: Request):
+    body = await request.json()
+    raw_mode = str(body.get("mode", "")).strip().lower()
+    try:
+        saved = set_execution_mode(raw_mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"mode": saved}
+
+
+# ---- Connected Devices & AI Performance Leaderboard ----
+
+@stewpid_router.post("/v1/devices/register")
+async def register_device(request: Request):
+    from openjarvis.server.omniroute_guard import get_omniroute_guard
+
+    body = await request.json()
+    device_id = str(body.get("id") or body.get("device_id") or "").strip()
+    if not device_id:
+        raise HTTPException(status_code=400, detail="Missing 'id' or 'device_id'")
+    name = str(body.get("name") or device_id).strip()
+    ip = str(body.get("ip") or (request.client.host if request.client else "")).strip()
+    dev = get_omniroute_guard().register_device(device_id, name=name, ip=ip)
+    return {"ok": True, "device": dev}
+
+
+@stewpid_router.get("/v1/devices/leaderboard")
+async def devices_and_ai_leaderboard():
+    from openjarvis.server.omniroute_guard import get_omniroute_guard
+
+    guard = get_omniroute_guard()
+    snap = guard.status_snapshot()
+    circuits = snap.get("circuits", {})
+
+    merged: Dict[str, Dict[str, Any]] = {}
+    for model_name, st in circuits.items():
+        succ = int(st.get("successes", 0))
+        fail = int(st.get("failures", 0))
+        total = succ + fail
+        rate = round((succ / total) * 100.0, 1) if total > 0 else 0.0
+        merged[model_name] = {
+            "model": model_name,
+            "successes": succ,
+            "failures": fail,
+            "success_rate": rate,
+            "avg_latency_ms": float(st.get("avg_latency_ms", 0.0)),
+            "status": "open" if st.get("open") else ("healthy" if succ > 0 or fail == 0 else "degraded"),
+        }
+
+    try:
+        mem_stats = get_personal_memory_store().stats()
+        for row in mem_stats.get("top_routes", []) or []:
+            key = str(row.get("key", ""))
+            if not key.startswith("model:"):
+                continue
+            mname = key.removeprefix("model:")
+            if mname not in merged:
+                succ = int(row.get("success_count", 0))
+                fail = int(row.get("failure_count", 0))
+                total = succ + fail
+                rate = round((succ / total) * 100.0, 1) if total > 0 else 0.0
+                merged[mname] = {
+                    "model": mname,
+                    "successes": succ,
+                    "failures": fail,
+                    "success_rate": rate,
+                    "avg_latency_ms": round(float(row.get("avg_latency_ms", 0.0)), 1),
+                    "status": "healthy" if succ >= fail else "degraded",
+                }
+    except Exception:
+        pass
+
+    ai_leaderboard = sorted(
+        merged.values(),
+        key=lambda x: (-x["success_rate"], -x["successes"], x["avg_latency_ms"] or 999999.0),
+    )
+    return {
+        "devices": guard.devices_snapshot(),
+        "ai_leaderboard": ai_leaderboard,
+    }
+
+
+__all__ = ["stewpid_router", "get_execution_mode", "set_execution_mode", "VALID_EXECUTION_MODES"]

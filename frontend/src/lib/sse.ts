@@ -11,6 +11,18 @@ export interface ChatRequest {
   request_id?: string;
 }
 
+export function getStewpidExecutionMode(): 'review' | 'auto' | 'turbo' {
+  try {
+    const mode = localStorage.getItem('stewpid-execution-mode');
+    if (mode === 'review' || mode === 'auto' || mode === 'turbo') {
+      return mode;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'auto';
+}
+
 export function getStewpidDeviceId(): string {
   try {
     const k = 'stewpid-device-id';
@@ -75,6 +87,7 @@ export async function* streamChat(
         'Content-Type': 'application/json',
         'X-Request-Id': reqId,
         'X-Stewpid-Device': getStewpidDeviceId(),
+        'X-Stewpid-Execution-Mode': getStewpidExecutionMode(),
         ...timeZoneHeaders(),
       }),
       body: JSON.stringify(request),

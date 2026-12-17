@@ -701,14 +701,21 @@ def serve(
                 executor=executor,
                 event_bus=bus,
             )
-            for ag in agent_manager.list_agents():
-                sched_type = ag.get("config", {}).get("schedule_type", "manual")
-                if sched_type in ("cron", "interval") and ag["status"] not in (
-                    "archived",
-                    "error",
-                ):
-                    agent_scheduler.register_agent(ag["id"])
-            agent_scheduler.start()
+
+            def _start_scheduler_bg() -> None:
+                try:
+                    for ag in agent_manager.list_agents():
+                        sched_type = ag.get("config", {}).get("schedule_type", "manual")
+                        if sched_type in ("cron", "interval") and ag["status"] not in (
+                            "archived",
+                            "error",
+                        ):
+                            agent_scheduler.register_agent(ag["id"])
+                    agent_scheduler.start()
+                except Exception as exc:
+                    logger.debug("Background agent scheduler start failed: %s", exc)
+
+            threading.Thread(target=_start_scheduler_bg, name="stewpid-scheduler-start", daemon=True).start()
             console.print("  Scheduler: [cyan]active[/cyan]")
         except Exception as exc:
             logger.debug("Agent scheduler init failed: %s", exc)

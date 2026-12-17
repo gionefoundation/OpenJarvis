@@ -189,8 +189,32 @@ def filter_tool_names_for_intent(intent: str, route_mode: str, all_tools: Sequen
     if not available:
         return None
 
+    if intent_l in {"greeting", "chat", "chitchat"}:
+        return set()
     if intent_l.startswith("youtube") or intent_l.startswith("brave"):
         selected = {n for n in available if n.startswith("brave_") or n in {"Snapshot", "Click", "Type", "Scroll", "Shortcut", "WaitFor"}}
+        return selected or None
+    if intent_l in {"photo_curate", "photo", "photo_curation"}:
+        selected = {n for n in available if n in {"photo_curate", "list_directory", "fs_manage"}}
+        return selected or None
+    if intent_l in {"shell_exec", "shell", "command", "terminal", "system_op"}:
+        selected = {n for n in available if n in {"shell_exec", "request_admin_powershell", "file_read", "list_directory"}}
+        return selected or None
+    if intent_l in {"scheduler", "schedule", "reminder", "cron"} or intent_l.startswith("schedule"):
+        selected = {
+            n
+            for n in available
+            if n in {
+                "schedule_task",
+                "list_scheduled_tasks",
+                "pause_scheduled_task",
+                "resume_scheduled_task",
+                "cancel_scheduled_task",
+            }
+        }
+        return selected or None
+    if intent_l in {"subagent", "sub_agent", "agent_manage", "delegate"} or intent_l.startswith("agent_"):
+        selected = {n for n in available if n in {"agent_spawn", "agent_send", "agent_list", "agent_kill"}}
         return selected or None
     if intent_l == "file_op":
         selected = {n for n in available if n in {"file_read", "file_write", "apply_patch", "list_directory", "search_files", "read_text_file", "fs_manage", "request_admin_powershell"}}

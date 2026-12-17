@@ -122,10 +122,20 @@ export function CommandPalette() {
     }
   }, [desktopKeyStorage]);
 
+  const sortedInstalled = [...models].sort((a, b) => {
+    if (a.id === 'auto') return -1;
+    if (b.id === 'auto') return 1;
+    return 0;
+  });
+
   const filtered = tab === 'installed'
     ? (query
-        ? models.filter((m) => m.id.toLowerCase().includes(query.toLowerCase()))
-        : models)
+        ? sortedInstalled.filter(
+            (m) =>
+              m.id.toLowerCase().includes(query.toLowerCase()) ||
+              (m.id === 'auto' && 'auto (prompt-routed)'.includes(query.toLowerCase())),
+          )
+        : sortedInstalled)
     : tab === 'catalogue'
     ? CATALOGUE_MODELS.filter((m) =>
         !installedIds.has(m.id) &&
@@ -386,7 +396,7 @@ export function CommandPalette() {
                       )}
                       <div className="flex-1 min-w-0">
                         <div className="text-sm truncate" style={{ color: isActive ? 'var(--color-accent)' : 'var(--color-text)', fontWeight: isActive ? 500 : 400 }}>
-                          {model.id}
+                          {model.id === 'auto' ? 'Auto (Prompt-Routed)' : model.id}
                         </div>
                       </div>
                       {isActive && (
@@ -395,7 +405,7 @@ export function CommandPalette() {
                         </span>
                       )}
                     </button>
-                    {model.owned_by !== 'litellm' && (
+                    {model.owned_by !== 'litellm' && model.id !== 'auto' && (
                       <button
                         onClick={() => handleDelete(model.id)}
                         disabled={isDeleting}

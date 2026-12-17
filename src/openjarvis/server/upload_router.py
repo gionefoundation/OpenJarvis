@@ -21,7 +21,8 @@ router = APIRouter(prefix="/v1/connectors/upload", tags=["upload"])
 # Helpers
 # ---------------------------------------------------------------------------
 
-_ALLOWED_EXTENSIONS = {".txt", ".md", ".csv", ".pdf", ".docx"}
+_TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".log", ".json", ".py", ".ts", ".tsx", ".js", ".yaml", ".yml"}
+_ALLOWED_EXTENSIONS = _TEXT_EXTENSIONS | {".pdf", ".docx"}
 
 
 def _chunk_text(text: str, max_chars: int = 1000) -> List[str]:
@@ -177,7 +178,7 @@ async def ingest_files(
         data = await upload.read()
 
         # Parse content based on extension
-        if ext in (".txt", ".md", ".csv"):
+        if ext in _TEXT_EXTENSIONS:
             try:
                 text = data.decode("utf-8")
             except UnicodeDecodeError:

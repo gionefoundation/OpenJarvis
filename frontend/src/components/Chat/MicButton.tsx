@@ -33,8 +33,11 @@ export function MicButton({ state, onClick, disabled, reason }: MicButtonProps) 
       onMouseLeave={() => setShowTooltip(false)}
     >
       <button
+        type="button"
         onClick={onClick}
         disabled={isInactive}
+        title={tooltipText}
+        aria-label={tooltipText}
         className="p-2 rounded-xl transition-all shrink-0"
         style={{
           background: state === 'recording'

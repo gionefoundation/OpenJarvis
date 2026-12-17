@@ -73,7 +73,8 @@ def messages_to_dicts(messages: Sequence[Message]) -> List[Dict[str, Any]]:
     """Convert ``Message`` objects to OpenAI-format dicts."""
     out: List[Dict[str, Any]] = []
     for m in messages:
-        d: Dict[str, Any] = {"role": m.role.value, "content": m.content}
+        role_val = m.role.value if hasattr(m.role, "value") else str(m.role)
+        d: Dict[str, Any] = {"role": role_val, "content": m.content}
         if m.name:
             d["name"] = m.name
         if m.tool_calls:

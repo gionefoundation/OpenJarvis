@@ -56,16 +56,14 @@ def _agent_model_candidates(model: str, guard) -> list[str]:
     """Return ordered candidate models with fast/healthy routing for Auto and combo routes."""
     requested = (model or "").strip()
     normalized = requested.lower()
-    if normalized in {"", "auto", "auto/best", "auto/best-chat", "auto/fast", "coding combo"}:
+    if normalized in {"", "auto", "coding combo"} or normalized.startswith("auto/"):
         chain = [c for c in guard.select_candidate_chain(requested or "auto") if c]
         if chain:
             return chain
     candidates = [requested] if requested else []
-    if normalized.startswith("auto/"):
-        for candidate in guard.select_candidate_chain(requested):
-            if candidate and candidate not in candidates:
-                candidates.append(candidate)
-                break
+    for candidate in guard.select_candidate_chain(requested or "auto"):
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
     return candidates or ["fast-completion"]
 
 
@@ -227,6 +225,16 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
     _allowed_tool_names = None
     _device_id = request.headers.get("X-Stewpid-Device", "local")
     _request_id = request.headers.get("X-Request-Id") or f"req-{uuid.uuid4().hex[:10]}"
+    _raw_exec_mode = request.headers.get("X-Stewpid-Execution-Mode", "").strip().lower()
+    if _raw_exec_mode in {"review", "auto", "turbo"}:
+        _execution_mode = _raw_exec_mode
+    else:
+        try:
+            from openjarvis.server.stewpid_routes import get_execution_mode
+
+            _execution_mode = get_execution_mode()
+        except Exception:
+            _execution_mode = "auto"
 
     if _last_user_text and not request_body.tools and not _has_images:
         try:
@@ -283,7 +291,7 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
         _req_lower = (model or "").strip().lower()
         if _has_images:
             model = _guard.select_candidate_chain(model, has_images=True)[0]
-        elif _req_lower in {"", "auto", "auto/best", "auto/best-chat", "auto/fast", "coding combo"}:
+        elif _req_lower in {"", "auto", "coding combo"} or _req_lower.startswith("auto/"):
             if _prediction is not None and _prediction.route_mode == "coding_llm":
                 model = _guard.select_candidate_chain("coding", has_images=False)[0]
             elif _prediction is not None and _prediction.route_mode == "reasoning_llm":
@@ -461,6 +469,7 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
                 allowed_tool_names=_allowed_tool_names,
                 request_id=_request_id,
                 device_id=_device_id,
+                execution_mode=_execution_mode,
             )
         return await _handle_stream(
             engine,
@@ -507,6 +516,7 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
                     allowed_tool_names=_allowed_tool_names,
                     request_id=_request_id,
                     device_id=_device_id,
+                    execution_mode=_execution_mode,
                 ),
                 timeout=90.0,  # Hard cap: prevent wedged OmniRoute from blocking indefinitely
             )
@@ -710,59 +720,76 @@ def _handle_direct(
     kwargs: dict[str, Any] = {}
     if req.tools:
         kwargs["tools"] = req.tools
-    if bus:
-        from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
-        from openjarvis.telemetry.wrapper import instrumented_generate
+    from openjarvis.server.omniroute_guard import get_omniroute_guard
 
-        # `app.state.engine` may already be an InstrumentedEngine (the
-        # common case when telemetry is wired in). If we then wrap it
-        # with `instrumented_generate`, BOTH layers fire a
-        # TELEMETRY_RECORD per call:
-        #
-        #   - InstrumentedEngine.generate() publishes a FULL record
-        #     (energy_joules, GPU stats, token_counting_version, ...).
-        #   - instrumented_generate() publishes a BARE record (timing +
-        #     tokens only; no energy meter, no version stamp).
-        #
-        # The doubled count was the dominant driver of the bimodal
-        # Wh/token distribution on the public leaderboard.
-        #
-        # The fix below is NOT "unwrap and call instrumented_generate":
-        # that would have replaced "doubled records" with "every
-        # request emits only a bare record with no energy / no version",
-        # which the leaderboard's `current_methodology_only=True` filter
-        # would then drop entirely. Instead, when the engine is already
-        # an InstrumentedEngine, skip the wrapper and call `generate`
-        # directly — InstrumentedEngine publishes the full per-record
-        # event itself with energy + version intact. Only fall back to
-        # the lightweight wrapper for engines that aren't already
-        # instrumented.
-        if isinstance(engine, InstrumentedEngine):
-            result = engine.generate(
-                messages,
-                model=model,
-                temperature=req.temperature,
-                max_tokens=req.max_tokens,
-                **kwargs,
-            )
-        else:
-            result = instrumented_generate(
+    guard = get_omniroute_guard()
+    candidates = [c for c in guard.select_candidate_chain(model) if c] or [model]
+    result: dict[str, Any] = {}
+    last_exc: Exception | None = None
+    used_model = model
+
+    def _call_once(cand: str) -> dict[str, Any]:
+        if bus:
+            from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+            from openjarvis.telemetry.wrapper import instrumented_generate
+
+            if isinstance(engine, InstrumentedEngine):
+                return engine.generate(
+                    messages,
+                    model=cand,
+                    temperature=req.temperature,
+                    max_tokens=req.max_tokens,
+                    **kwargs,
+                )
+            return instrumented_generate(
                 engine,
                 messages,
-                model=model,
+                model=cand,
                 bus=bus,
                 temperature=req.temperature,
                 max_tokens=req.max_tokens,
                 **kwargs,
             )
-    else:
-        result = engine.generate(
+        return engine.generate(
             messages,
-            model=model,
+            model=cand,
             temperature=req.temperature,
             max_tokens=req.max_tokens,
             **kwargs,
         )
+
+    for candidate in candidates:
+        try:
+            res = _call_once(candidate)
+        except (EngineConnectionError, httpx.HTTPError, TimeoutError, ValueError) as exc:
+            last_exc = exc
+            guard.record_failure(candidate, str(exc))
+            if candidate != candidates[-1]:
+                logging.getLogger("openjarvis.server").warning(
+                    "Direct route %s failed (%s); falling back to next candidate",
+                    candidate,
+                    exc,
+                )
+                continue
+            raise
+        c_text = res.get("content", "")
+        c_tools = res.get("tool_calls")
+        if not (c_text or "").strip() and not c_tools:
+            guard.record_failure(candidate, "empty response")
+            if candidate != candidates[-1]:
+                logging.getLogger("openjarvis.server").warning(
+                    "Direct route %s returned empty response; falling back to next candidate",
+                    candidate,
+                )
+                continue
+        result = res
+        used_model = candidate
+        break
+    else:
+        if last_exc is not None:
+            raise last_exc
+
+    model = used_model
     content = result.get("content", "")
     usage = result.get("usage", {})
     tool_calls = result.get("tool_calls")
@@ -845,6 +872,7 @@ def _handle_agent(
     allowed_tool_names: set[str] | None = None,
     request_id: str = "",
     device_id: str = "local",
+    execution_mode: str = "auto",
 ) -> ChatCompletionResponse:
     """Run through agent.
 
@@ -874,6 +902,7 @@ def _handle_agent(
         ctx.metadata["allowed_tool_names"] = allowed_tool_names
     ctx.metadata["request_id"] = rid
     ctx.metadata["cancel_check"] = lambda: guard.is_cancelled(rid)
+    ctx.metadata["execution_mode"] = execution_mode
     if len(req.messages) > 1:
         prior = _to_messages(req.messages[:-1])
         for m in prior:
@@ -908,16 +937,23 @@ def _handle_agent(
                             result = collector.run(input_text, context=ctx)
                         else:
                             result = agent.run(input_text, context=ctx)
-                    except (EngineConnectionError, httpx.HTTPError, TimeoutError) as exc:
+                    except (EngineConnectionError, httpx.HTTPError, TimeoutError, ValueError) as exc:
                         last_error = exc
                         guard.record_failure(candidate, str(exc))
                         if candidate == candidates[-1]:
                             raise
                         logging.getLogger("openjarvis.server").warning(
-                            "Model route %s failed; trying one configured fallback",
+                            "Model route %s failed; trying next configured fallback",
                             candidate,
                         )
                     else:
+                        if not (result.content or "").strip() and candidate != candidates[-1]:
+                            guard.record_failure(candidate, "empty response")
+                            logging.getLogger("openjarvis.server").warning(
+                                "Model route %s returned empty response; trying next configured fallback",
+                                candidate,
+                            )
+                            continue
                         model = candidate
                         break
                 else:
@@ -976,6 +1012,20 @@ def _handle_agent(
     )
 
 
+def _extract_text_content(content: Any) -> str:
+    """Extract plain text from string or multimodal list message content."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            p["text"]
+            for p in content
+            if isinstance(p, dict) and isinstance(p.get("text"), str)
+        ]
+        return " ".join(parts).strip()
+    return ""
+
+
 async def _handle_agent_stream(
     agent,
     model: str,
@@ -988,6 +1038,7 @@ async def _handle_agent_stream(
     allowed_tool_names: set[str] | None = None,
     request_id: str = "",
     device_id: str = "local",
+    execution_mode: str = "auto",
 ):
     """Run the configured agent and return its result as an SSE response.
 
@@ -1004,7 +1055,7 @@ async def _handle_agent_stream(
     query_text = ""
     for message in reversed(req.messages):
         if message.role == "user" and message.content:
-            query_text = message.content
+            query_text = _extract_text_content(message.content)
             break
 
     async def generate():
@@ -1028,6 +1079,7 @@ async def _handle_agent_stream(
                     allowed_tool_names=allowed_tool_names,
                     request_id=request_id,
                     device_id=device_id,
+                    execution_mode=execution_mode,
                 ),
                 timeout=90.0,  # Hard cap: prevent wedged OmniRoute from blocking indefinitely
             )
@@ -1300,7 +1352,7 @@ async def _handle_stream(
     query_text = ""
     for _m in reversed(req.messages):
         if _m.role == "user" and _m.content:
-            query_text = _m.content
+            query_text = _extract_text_content(_m.content)
             break
 
     # Route directly to the right backend — bypasses engine routing entirely
@@ -1310,7 +1362,13 @@ async def _handle_stream(
         "cloud" if use_cloud else (_engine_key_for_model(engine, model) or "ollama")
     )
 
+    from openjarvis.server.omniroute_guard import get_omniroute_guard
+
+    guard = get_omniroute_guard()
+    candidates = [c for c in guard.select_candidate_chain(model) if c] or [model]
+
     async def generate():
+        nonlocal model
         started_at = time.time()
         full_content = ""
         # Start with the configured route, then correct it below if the
@@ -1328,83 +1386,94 @@ async def _handle_stream(
         )
         yield f"data: {first_chunk.model_dump_json()}\n\n"
 
-        try:
-            # Cloud models → direct cloud API (reads keys from disk).
-            # Local models → engine.stream() first so mock engines work in
-            # tests.  Fall back to stream_local() only when the engine would
-            # mis-route the request to a cloud backend (MultiEngine routing
-            # confusion), which is detected by checking the routed engine's
-            # is_cloud attribute.
-            if use_cloud:
-                token_iter = stream_cloud(
-                    model, messages, req.temperature, req.max_tokens
-                )
-            else:
-                # Use engine.stream() by default (preserves mock-engine
-                # compatibility in tests).  Only fall back to stream_local()
-                # when a real MultiEngine would mis-route the local model to a
-                # cloud backend — detected via isinstance so mocks are not
-                # accidentally matched.
-                _use_local_fallback = False
-                try:
-                    from openjarvis.engine.multi import MultiEngine
-
-                    _inner = getattr(engine, "_inner", engine)
-                    if isinstance(_inner, MultiEngine):
-                        _routed = _inner._engine_for(model)
-                        if _routed is not None and getattr(_routed, "is_cloud", False):
-                            _use_local_fallback = True
-                except Exception:
-                    pass
-                if _use_local_fallback:
-                    actual_telemetry_engine = "ollama"
-                    token_iter = stream_local(
-                        model, messages, req.temperature, req.max_tokens
+        last_exc: Exception | None = None
+        for cand in candidates:
+            cand_cloud = await asyncio.to_thread(_uses_direct_cloud_router, engine, cand)
+            actual_telemetry_engine = (
+                "cloud" if cand_cloud else (_engine_key_for_model(engine, cand) or "ollama")
+            )
+            try:
+                if cand_cloud:
+                    token_iter = stream_cloud(
+                        cand, messages, req.temperature, req.max_tokens
                     )
                 else:
-                    token_iter = engine.stream(
-                        messages,
-                        model=model,
-                        temperature=req.temperature,
-                        max_tokens=req.max_tokens,
+                    _use_local_fallback = False
+                    try:
+                        from openjarvis.engine.multi import MultiEngine
+
+                        _inner = getattr(engine, "_inner", engine)
+                        if isinstance(_inner, MultiEngine):
+                            _routed = _inner._engine_for(cand)
+                            if _routed is not None and getattr(_routed, "is_cloud", False):
+                                _use_local_fallback = True
+                    except Exception:
+                        pass
+                    if _use_local_fallback:
+                        actual_telemetry_engine = "ollama"
+                        token_iter = stream_local(
+                            cand, messages, req.temperature, req.max_tokens
+                        )
+                    else:
+                        token_iter = engine.stream(
+                            messages,
+                            model=cand,
+                            temperature=req.temperature,
+                            max_tokens=req.max_tokens,
+                        )
+                async for token in token_iter:
+                    full_content += token
+                    chunk = ChatCompletionChunk(
+                        id=chunk_id,
+                        model=cand,
+                        choices=[
+                            StreamChoice(
+                                delta=DeltaMessage(content=token),
+                            )
+                        ],
                     )
-            async for token in token_iter:
-                full_content += token
-                chunk = ChatCompletionChunk(
+                    yield f"data: {chunk.model_dump_json()}\n\n"
+                if not full_content.strip():
+                    guard.record_failure(cand, "empty response")
+                    if cand != candidates[-1]:
+                        logging.getLogger("openjarvis.server").warning(
+                            "Stream route %s returned empty response; falling back",
+                            cand,
+                        )
+                        continue
+                model = cand
+                guard.record_success(cand, (time.time() - started_at) * 1000.0)
+                break
+            except Exception as exc:
+                last_exc = exc
+                guard.record_failure(cand, str(exc))
+                if not full_content.strip() and cand != candidates[-1]:
+                    logging.getLogger("openjarvis.server").warning(
+                        "Stream route %s failed (%s); falling back",
+                        cand,
+                        exc,
+                    )
+                    continue
+                logging.getLogger("openjarvis.server").error(
+                    "Stream error: %s",
+                    exc,
+                    exc_info=True,
+                )
+                error_chunk = ChatCompletionChunk(
                     id=chunk_id,
-                    model=model,
+                    model=cand,
                     choices=[
                         StreamChoice(
-                            delta=DeltaMessage(content=token),
+                            delta=DeltaMessage(
+                                content=f"\n\nError during generation: {exc}",
+                            ),
+                            finish_reason="stop",
                         )
                     ],
                 )
-                yield f"data: {chunk.model_dump_json()}\n\n"
-        except Exception as exc:
-            # Surface errors as a content chunk so the frontend can
-            # display them instead of silently failing.
-            import logging
-
-            logging.getLogger("openjarvis.server").error(
-                "Stream error: %s",
-                exc,
-                exc_info=True,
-            )
-            error_chunk = ChatCompletionChunk(
-                id=chunk_id,
-                model=model,
-                choices=[
-                    StreamChoice(
-                        delta=DeltaMessage(
-                            content=f"\n\nError during generation: {exc}",
-                        ),
-                        finish_reason="stop",
-                    )
-                ],
-            )
-            yield f"data: {error_chunk.model_dump_json()}\n\n"
-            yield "data: [DONE]\n\n"
-            return
+                yield f"data: {error_chunk.model_dump_json()}\n\n"
+                yield "data: [DONE]\n\n"
+                return
 
         if not full_content.strip():
             error_chunk = ChatCompletionChunk(
@@ -1520,6 +1589,7 @@ async def list_models(request: Request) -> ModelListResponse:
     active_model = getattr(request.app.state, "model", "")
     if active_model and active_model in model_ids:
         model_ids = [active_model] + [m for m in model_ids if m != active_model]
+    model_ids = ["auto"] + [m for m in model_ids if m != "auto"]
 
     return ModelListResponse(
         data=[

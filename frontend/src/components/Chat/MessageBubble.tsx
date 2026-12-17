@@ -5,7 +5,8 @@ import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import 'katex/dist/katex.min.css';
-import { Copy, Check } from 'lucide-react';
+import { Copy, Check, FileText, Square } from 'lucide-react';
+import { useTtsStore } from '../../lib/tts';
 import { AudioPlayer } from './AudioPlayer';
 import { ToolCallCard } from './ToolCallCard';
 import { ResearchTimeline } from './ResearchTimeline';
@@ -118,6 +119,9 @@ const MARKDOWN_COMPONENTS: Record<string, any> = {
 
 export const MessageBubble = memo(function MessageBubble({ message, isLive = false }: Props) {
   const isUser = message.role === 'user';
+  const ttsState = useTtsStore((s) => s.state);
+  const stopTts = useTtsStore((s) => s.stop);
+  const ttsBusy = ttsState === 'loading' || ttsState === 'speaking';
 
   const cleanContent = useMemo(() => stripThinkTags(message.content), [message.content]);
 
@@ -166,6 +170,20 @@ export const MessageBubble = memo(function MessageBubble({ message, isLive = fal
               ))}
             </div>
           )}
+          {message.attachments && message.attachments.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 mb-2">
+              {message.attachments.map((att, idx) => (
+                <span
+                  key={`${att.name}-${idx}`}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs"
+                  style={{ background: 'rgba(255,255,255,0.14)' }}
+                >
+                  <FileText size={12} />
+                  {att.name}
+                </span>
+              ))}
+            </div>
+          )}
           {message.content}
         </div>
       </div>
@@ -208,11 +226,28 @@ export const MessageBubble = memo(function MessageBubble({ message, isLive = fal
         </div>
       )}
 
-      {/* Footer: copy + read aloud + x-ray */}
+      {/* Footer: copy + read aloud + stop speech + x-ray */}
       <div className="flex items-center gap-2 mt-1.5">
         <CopyMessageButton content={cleanContent} />
         {!isUser && !isLive && (
           <SpeakMessageButton messageId={message.id} content={cleanContent} />
+        )}
+        {!isUser && ttsBusy && (
+          <button
+            type="button"
+            onClick={() => stopTts()}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium transition-colors cursor-pointer"
+            style={{
+              background: 'rgba(239, 68, 68, 0.12)',
+              border: '1px solid rgba(239, 68, 68, 0.35)',
+              color: 'var(--color-error)',
+            }}
+            title="Stop speech"
+            aria-label="Stop speech"
+          >
+            <Square size={11} />
+            <span>Stop</span>
+          </button>
         )}
       </div>
       <XRayFooter

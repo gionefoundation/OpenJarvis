@@ -30,6 +30,7 @@ interface TtsStore {
 }
 
 interface QueuedAudioItem {
+  text: string;
   promise: Promise<Blob | null>;
 }
 
@@ -110,8 +111,112 @@ function releaseActiveAudio(): void {
   }
 }
 
+function cancelBrowserSpeech(): void {
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window && window.speechSynthesis) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // Ignore browser speechSynthesis cancel errors.
+    }
+  }
+}
+
+function pickBrowserVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
+  if (!voices.length) return null;
+  const maleRe = /\b(madhur|prabhat|hemant|ravi|david|mark|george|alex|daniel|james|male)\b/i;
+  const preferredFemaleRe = /\b(swara|neerja|kalpana|heera|lekha|veena|aditi|raveena|kajal)\b/i;
+
+  const preferredNamed = voices.find((v) => preferredFemaleRe.test(v.name));
+  if (preferredNamed) return preferredNamed;
+
+  const hindiFemale = voices.find(
+    (v) => v.lang.toLowerCase().startsWith('hi') && !maleRe.test(v.name),
+  );
+  if (hindiFemale) return hindiFemale;
+
+  const indianEnglishFemale = voices.find(
+    (v) => v.lang.toLowerCase() === 'en-in' && !maleRe.test(v.name),
+  );
+  if (indianEnglishFemale) return indianEnglishFemale;
+
+  const anyIndianNonMale = voices.find((v) => {
+    const lang = v.lang.toLowerCase();
+    return (lang.startsWith('hi') || lang === 'en-in') && !maleRe.test(v.name);
+  });
+  if (anyIndianNonMale) return anyIndianNonMale;
+
+  const englishFemale = voices.find(
+    (v) => v.lang.toLowerCase().startsWith('en') && /\b(zira|aria|jenny|samantha|female)\b/i.test(v.name) && !maleRe.test(v.name),
+  );
+  if (englishFemale) return englishFemale;
+
+  return voices.find((v) => !maleRe.test(v.name)) ?? null;
+}
+
+function speakWithBrowserFallback(
+  text: string,
+  mine: number,
+  set: (partial: Partial<TtsStore>) => void,
+): Promise<boolean> {
+  if (
+    typeof window === 'undefined'
+    || !('speechSynthesis' in window)
+    || !window.speechSynthesis
+    || typeof SpeechSynthesisUtterance === 'undefined'
+  ) {
+    return Promise.resolve(false);
+  }
+
+  return new Promise<boolean>((resolve) => {
+    try {
+      const synth = window.speechSynthesis;
+      const utterance = new SpeechSynthesisUtterance(text);
+      const voice = pickBrowserVoice(synth.getVoices?.() ?? []);
+      if (voice) {
+        utterance.voice = voice;
+        utterance.lang = voice.lang;
+      } else {
+        utterance.lang = 'hi-IN';
+      }
+
+      cancelCurrentPlayback = () => {
+        utterance.onend = null;
+        utterance.onerror = null;
+        cancelBrowserSpeech();
+        resolve(true);
+      };
+
+      utterance.onend = () => {
+        cancelCurrentPlayback = null;
+        if (mine === token && audioQueue.length === 0 && streamEnded) {
+          set({ state: 'idle', speakingId: null });
+        }
+        resolve(true);
+      };
+      utterance.onerror = () => {
+        cancelCurrentPlayback = null;
+        resolve(false);
+      };
+
+      if (mine !== token) {
+        cancelCurrentPlayback = null;
+        resolve(true);
+        return;
+      }
+
+      set({ state: 'speaking', speakingId: currentDisplayId });
+      settleFirstPlay();
+      synth.speak(utterance);
+    } catch {
+      cancelCurrentPlayback = null;
+      resolve(false);
+    }
+  });
+}
+
 function teardown(): void {
   releaseActiveAudio();
+  cancelBrowserSpeech();
   for (const ac of controllers) {
     ac.abort();
   }
@@ -194,7 +299,7 @@ function enqueueChunkText(
       controllers.delete(ac);
     });
 
-  audioQueue.push({ promise });
+  audioQueue.push({ text: speakable, promise });
   chunksQueued += 1;
   notifyQueue();
 
@@ -219,7 +324,14 @@ async function runPlaybackLoop(
       }
 
       const item = audioQueue.shift()!;
-      const blob = await item.promise;
+      let blob: Blob | null = null;
+      try {
+        blob = await item.promise;
+      } catch (err) {
+        const spokeFallback = await speakWithBrowserFallback(item.text, mine, set);
+        if (spokeFallback) continue;
+        throw err;
+      }
       if (mine !== token) break;
       if (!blob) continue;
 

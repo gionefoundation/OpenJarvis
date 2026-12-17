@@ -57,15 +57,74 @@ class OmniRouteGuard:
         self._active_requests: Dict[str, Dict[str, Any]] = {}
         self._cancelled_ids: set[str] = set()
         self._circuits: Dict[str, _CircuitState] = {}
+        self._devices: Dict[str, Dict[str, Any]] = {
+            "local": {
+                "id": "local",
+                "name": "Local Host",
+                "ip": "127.0.0.1",
+                "last_seen": time.time(),
+                "requests": 0,
+                "active": 0,
+                "last_model": "",
+            }
+        }
+
+    def register_device(
+        self,
+        device_id: str,
+        *,
+        name: Optional[str] = None,
+        ip: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        did = (device_id or "local").strip() or "local"
+        now = time.time()
+        with self._lock:
+            dev = self._devices.setdefault(
+                did,
+                {
+                    "id": did,
+                    "name": name or did,
+                    "ip": ip or "",
+                    "last_seen": now,
+                    "requests": 0,
+                    "active": 0,
+                    "last_model": "",
+                },
+            )
+            if name:
+                dev["name"] = name
+            if ip:
+                dev["ip"] = ip
+            dev["last_seen"] = now
+            return dict(dev)
 
     def register_request(self, request_id: Optional[str] = None, *, device_id: str = "local", model: str = "") -> str:
         rid = request_id or f"req-{uuid.uuid4().hex[:10]}"
+        did = (device_id or "local").strip() or "local"
+        now = time.time()
         with self._lock:
             self._active_requests[rid] = {
-                "device_id": device_id,
+                "device_id": did,
                 "model": model,
-                "started_at": time.time(),
+                "started_at": now,
             }
+            dev = self._devices.setdefault(
+                did,
+                {
+                    "id": did,
+                    "name": did,
+                    "ip": "",
+                    "last_seen": now,
+                    "requests": 0,
+                    "active": 0,
+                    "last_model": "",
+                },
+            )
+            dev["last_seen"] = now
+            dev["requests"] = int(dev.get("requests", 0)) + 1
+            dev["active"] = int(dev.get("active", 0)) + 1
+            if model:
+                dev["last_model"] = model
         return rid
 
     def cancel_request(self, request_id: str) -> bool:
@@ -79,8 +138,14 @@ class OmniRouteGuard:
 
     def finish_request(self, request_id: str) -> None:
         with self._lock:
-            self._active_requests.pop(request_id, None)
+            info = self._active_requests.pop(request_id, None)
             self._cancelled_ids.discard(request_id)
+            if info:
+                did = info.get("device_id", "local")
+                dev = self._devices.get(did)
+                if dev is not None:
+                    dev["active"] = max(0, int(dev.get("active", 0)) - 1)
+                    dev["last_seen"] = time.time()
 
     def acquire_slot(self, *, device_id: str = "local", timeout: float = 15.0) -> bool:
         with self._lock:
@@ -145,7 +210,7 @@ class OmniRouteGuard:
             key = (mode_or_model or "auto").strip().lower()
             if key in CURATED_ROUTING_MODES:
                 base_chain = list(CURATED_ROUTING_MODES[key])
-            elif key in {"auto/best", "auto/best-chat", "auto/fast"}:
+            elif key.startswith("auto/"):
                 base_chain = list(CURATED_ROUTING_MODES["auto"])
             elif key == "coding combo":
                 # Prefer fast-completion for trivial tasks; coding combo kept as final fallback
@@ -155,6 +220,29 @@ class OmniRouteGuard:
 
         healthy = [m for m in base_chain if not self.is_circuit_open(m)]
         return healthy or base_chain
+
+    def devices_snapshot(self, online_ttl_s: float = 300.0) -> List[Dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            out: List[Dict[str, Any]] = []
+            for dev in self._devices.values():
+                active = int(dev.get("active", 0))
+                last_seen = float(dev.get("last_seen", now))
+                is_online = dev["id"] == "local" or active > 0 or (now - last_seen) < online_ttl_s
+                out.append(
+                    {
+                        "id": dev["id"],
+                        "name": dev.get("name") or dev["id"],
+                        "ip": dev.get("ip", ""),
+                        "status": "online" if is_online else "idle",
+                        "last_seen": last_seen,
+                        "requests": int(dev.get("requests", 0)),
+                        "active": active,
+                        "last_model": dev.get("last_model", ""),
+                    }
+                )
+            out.sort(key=lambda d: (0 if d["id"] == "local" else 1, -d["last_seen"]))
+            return out
 
     def status_snapshot(self) -> Dict[str, Any]:
         now = time.monotonic()

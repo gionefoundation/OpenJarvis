@@ -14,7 +14,14 @@ import type {
   ToolCallInfo,
   TokenUsage,
 } from '../types';
-import type { ManagedAgent } from './api';
+import type { ExecutionMode, ManagedAgent } from './api';
+import {
+  EXECUTION_MODE_STORAGE_KEY,
+  getExecutionMode,
+  isValidExecutionMode,
+  syncExecutionMode,
+} from './api';
+export type { ExecutionMode };
 import { isEmbedOnlyModel } from './model-capabilities';
 import { serializeToolCallArguments } from './tool-call';
 
@@ -247,6 +254,10 @@ interface AppState {
   // Deep Research toggle
   deepResearch: boolean;
   setDeepResearch: (on: boolean) => void;
+
+  // Execution Mode ('review' | 'auto' | 'turbo')
+  executionMode: ExecutionMode;
+  setExecutionMode: (mode: ExecutionMode) => void;
 
   // Actions: models & server
   setModels: (models: ModelInfo[]) => void;
@@ -522,6 +533,19 @@ export const useAppStore = create<AppState>((set, get) => {
     deepResearch: false,
     setDeepResearch: (on: boolean) => set({ deepResearch: on }),
 
+    // ── Execution Mode ────────────────────────────────────────────
+    executionMode: getExecutionMode(),
+    setExecutionMode: (mode: ExecutionMode) => {
+      if (!isValidExecutionMode(mode)) return;
+      try {
+        localStorage.setItem(EXECUTION_MODE_STORAGE_KEY, mode);
+      } catch {
+        // Ignore storage quota/access errors.
+      }
+      set({ executionMode: mode });
+      void syncExecutionMode(mode);
+    },
+
     // ── Models & server ────────────────────────────────────────────
 
     setModels: (models: ModelInfo[]) =>
@@ -531,10 +555,18 @@ export const useAppStore = create<AppState>((set, get) => {
         // embedder and every chat failed with HTTP 400 "does not support
         // chat". Prefer a real chat model for selection / fallback.
         const chatModels = models.filter((m) => !isEmbedOnlyModel(m.id));
+        const hasAutoModel = chatModels.some((m) => m.id === 'auto');
+        const isLegacyAutoAlias = (id: string) =>
+          id === 'coding combo' || id === 'auto/llama';
+        const explicitDefault =
+          state.settings.defaultModel &&
+          !isLegacyAutoAlias(state.settings.defaultModel) &&
+          chatModels.some((m) => m.id === state.settings.defaultModel)
+            ? state.settings.defaultModel
+            : '';
         const preferred =
-          (state.settings.defaultModel &&
-            chatModels.some((m) => m.id === state.settings.defaultModel) &&
-            state.settings.defaultModel) ||
+          explicitDefault ||
+          (hasAutoModel ? 'auto' : '') ||
           chatModels[0]?.id ||
           models.find((m) => !isEmbedOnlyModel(m.id))?.id ||
           '';
@@ -544,8 +576,10 @@ export const useAppStore = create<AppState>((set, get) => {
         const currentMissing =
           !!state.selectedModel &&
           !models.some((m) => m.id === state.selectedModel);
+        const currentIsStaleAuto =
+          hasAutoModel && isLegacyAutoAlias(state.selectedModel);
 
-        if (!state.selectedModel || currentIsBad || currentMissing) {
+        if (!state.selectedModel || currentIsBad || currentMissing || currentIsStaleAuto) {
           // Prefer a real chat model. If none exist, clear a bad/missing
           // selection rather than keeping an embed-only id that 400s on chat.
           return {

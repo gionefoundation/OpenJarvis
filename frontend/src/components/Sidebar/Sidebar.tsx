@@ -151,7 +151,7 @@ export function Sidebar() {
                 {deepResearch
                   ? 'Deep Research'
                   : (selectedModel === 'coding combo' || selectedModel === 'auto' || !selectedModel)
-                    ? 'Auto (Stewpid Smart)'
+                    ? 'Auto (Prompt-Routed)'
                     : selectedModel}
               </span>
               {modelLoading && (

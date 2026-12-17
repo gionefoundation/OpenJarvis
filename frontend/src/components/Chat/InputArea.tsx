@@ -1,9 +1,17 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { Send, Square, Paperclip, Search, Camera, Volume2, VolumeX, X as XIcon } from 'lucide-react';
+import { Send, Square, Paperclip, Camera, Volume2, VolumeX, X as XIcon, FileText, Shield, ShieldCheck, Sparkles, Zap, ChevronDown, Check, Cpu } from 'lucide-react';
 import { toast } from 'sonner';
-import { useAppStore, generateId } from '../../lib/store';
+import { useAppStore, generateId, type ExecutionMode } from '../../lib/store';
 import { cancelChatRequest, streamChat, streamResearch } from '../../lib/sse';
-import { authHeaders, fetchSavings, getBase } from '../../lib/api';
+import { authHeaders, fetchSavings, getBase, uploadConnectorFiles } from '../../lib/api';
+import { PermissionCenterModal } from './PermissionCenterModal';
+import {
+  classifyAttachmentFile,
+  extractClipboardPayload,
+  formatMessageWithAttachments,
+  insertTextAtSelection,
+  truncateAttachmentText,
+} from '../../lib/attachments';
 import { listConnectors, getSyncStatus } from '../../lib/connectors-api';
 import { serializeToolCallArguments } from '../../lib/tool-call';
 import {
@@ -15,6 +23,7 @@ import { MicButton } from './MicButton';
 import { useSpeech } from '../../hooks/useSpeech';
 import { useTtsStore } from '../../lib/tts';
 import type {
+  ChatFileAttachment,
   ChatMessage,
   MessageTelemetry,
   ResearchSearchTrace,
@@ -87,8 +96,39 @@ interface ImageAttachment {
   dataUrl: string;
 }
 
+interface PendingFileAttachment extends ChatFileAttachment {
+  id: string;
+}
+
 const MAX_IMAGES = 4;
+const MAX_FILES = 6;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+
+const EXECUTION_MODES: Array<{
+  value: ExecutionMode;
+  label: string;
+  description: string;
+  icon: typeof Shield;
+}> = [
+  {
+    value: 'review',
+    label: 'Request Review',
+    description: 'Run commands in sandbox; ask before sensitive operations.',
+    icon: Shield,
+  },
+  {
+    value: 'auto',
+    label: 'Auto',
+    description: 'Automatically decide if commands run.',
+    icon: Sparkles,
+  },
+  {
+    value: 'turbo',
+    label: 'Turbo',
+    description: 'Run all commands without restrictions.',
+    icon: Zap,
+  },
+];
 
 async function compressImageFile(file: File): Promise<ImageAttachment> {
   const rawUrl = await new Promise<string>((resolve, reject) => {
@@ -131,9 +171,15 @@ async function compressImageFile(file: File): Promise<ImageAttachment> {
 export function InputArea() {
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<ImageAttachment[]>([]);
+  const [fileAttachments, setFileAttachments] = useState<PendingFileAttachment[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [execMenuOpen, setExecMenuOpen] = useState(false);
+  const [permOpen, setPermOpen] = useState(false);
+  const [mcpReady, setMcpReady] = useState<boolean | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const execMenuRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const activeReqIdRef = useRef<string>('');
 
@@ -154,9 +200,44 @@ export function InputArea() {
   const resetStream = useAppStore((s) => s.resetStream);
   const modelLoading = useAppStore((s) => s.modelLoading);
   const deepResearch = useAppStore((s) => s.deepResearch);
-  const setDeepResearch = useAppStore((s) => s.setDeepResearch);
+  const executionMode = useAppStore((s) => s.executionMode);
+  const setExecutionMode = useAppStore((s) => s.setExecutionMode);
+  const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const corpusSync = useResearchCorpusSync(deepResearch);
   const isCurrentChatStreaming = streamState.isStreaming && streamState.conversationId === activeId;
+
+  useEffect(() => {
+    let cancelled = false;
+    const base = getBase();
+    fetch(`${base}/v1/permissions/fs`, { headers: authHeaders() })
+      .then((r) => {
+        if (!cancelled) setMcpReady(r.ok);
+      })
+      .catch(() => {
+        if (!cancelled) setMcpReady(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!execMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (execMenuRef.current && !execMenuRef.current.contains(e.target as Node)) {
+        setExecMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExecMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [execMenuOpen]);
 
   const {
     state: speechState,
@@ -179,10 +260,9 @@ export function InputArea() {
     prevModelRef.current = selectedModel;
   }, [selectedModel, streamState.isStreaming, resetStream]);
 
-  const micDisabled = !speechEnabled || !speechAvailable || streamState.isStreaming;
+  const micDisabled = !speechAvailable || streamState.isStreaming;
   const micReason: 'not-enabled' | 'no-backend' | 'streaming' | undefined =
-    !speechEnabled ? 'not-enabled'
-    : !speechAvailable ? 'no-backend'
+    !speechAvailable ? 'no-backend'
     : streamState.isStreaming ? 'streaming'
     : undefined;
 
@@ -214,17 +294,111 @@ export function InputArea() {
     el.style.height = Math.min(el.scrollHeight, 200) + 'px';
   }, [input]);
 
-  const addImageFiles = useCallback(async (files: FileList | File[]) => {
-    const imgs = Array.from(files).filter((f) => f.type.startsWith('image/'));
-    if (imgs.length === 0) return;
-    const slots = MAX_IMAGES - attachments.length;
-    if (slots <= 0) {
-      toast.error(`Maximum ${MAX_IMAGES} images per message`);
-      return;
+  const addFiles = useCallback(async (files: FileList | File[]) => {
+    const incoming = Array.from(files);
+    if (incoming.length === 0) return;
+
+    const imageQueue: File[] = [];
+    const textQueue: File[] = [];
+    const docQueue: File[] = [];
+    const unsupportedNames: string[] = [];
+
+    for (const file of incoming) {
+      const kind = classifyAttachmentFile(file);
+      if (kind === 'image') imageQueue.push(file);
+      else if (kind === 'text') textQueue.push(file);
+      else if (kind === 'document') docQueue.push(file);
+      else unsupportedNames.push(file.name || 'unknown file');
     }
-    const processed = await Promise.all(imgs.slice(0, slots).map(compressImageFile));
-    setAttachments((prev) => [...prev, ...processed].slice(0, MAX_IMAGES));
-  }, [attachments.length]);
+
+    if (unsupportedNames.length > 0) {
+      toast.error(
+        `Unsupported file type: ${unsupportedNames.join(', ')}. Supported: images, text/log/code files, PDF, DOCX.`,
+      );
+    }
+
+    if (imageQueue.length > 0) {
+      const slots = MAX_IMAGES - attachments.length;
+      if (slots <= 0) {
+        toast.error(`Maximum ${MAX_IMAGES} images per message`);
+      } else {
+        try {
+          const processed = await Promise.all(
+            imageQueue.slice(0, slots).map(compressImageFile),
+          );
+          setAttachments((prev) => [...prev, ...processed].slice(0, MAX_IMAGES));
+        } catch (err: any) {
+          toast.error(err?.message || 'Failed to read attached image');
+        }
+      }
+    }
+
+    if (textQueue.length > 0) {
+      const slots = MAX_FILES - fileAttachments.length;
+      if (slots <= 0) {
+        toast.error(`Maximum ${MAX_FILES} files per message`);
+      } else {
+        const added: PendingFileAttachment[] = [];
+        for (const file of textQueue.slice(0, slots)) {
+          try {
+            const raw = await file.text();
+            const { content, truncated } = truncateAttachmentText(raw);
+            if (truncated) {
+              toast.warning(`${file.name} was truncated to fit context limits`);
+            }
+            added.push({
+              id: generateId(),
+              name: file.name,
+              kind: 'text',
+              size: file.size,
+              content,
+              truncated,
+            });
+          } catch (err: any) {
+            toast.error(`Failed to read ${file.name}: ${err?.message || 'Unknown error'}`);
+          }
+        }
+        if (added.length > 0) {
+          setFileAttachments((prev) => [...prev, ...added].slice(0, MAX_FILES));
+        }
+      }
+    }
+
+    if (docQueue.length > 0) {
+      const remainingSlots = Math.max(0, MAX_FILES - fileAttachments.length - textQueue.length);
+      if (remainingSlots <= 0) {
+        toast.error(`Maximum ${MAX_FILES} files per message`);
+      } else {
+        setUploadingFiles(true);
+        try {
+          for (const file of docQueue.slice(0, remainingSlots)) {
+            try {
+              const res = await uploadConnectorFiles([file]);
+              setFileAttachments((prev) =>
+                [
+                  ...prev,
+                  {
+                    id: generateId(),
+                    name: file.name,
+                    kind: 'document' as const,
+                    size: file.size,
+                    chunksAdded: res.chunks_added,
+                  },
+                ].slice(0, MAX_FILES),
+              );
+              toast.success(
+                `Uploaded ${file.name} (${res.chunks_added} chunk${res.chunks_added === 1 ? '' : 's'} indexed)`,
+              );
+            } catch (err: any) {
+              toast.error(`Upload failed for ${file.name}: ${err?.message || 'Unknown error'}`);
+            }
+          }
+        } finally {
+          setUploadingFiles(false);
+        }
+      }
+    }
+  }, [attachments.length, fileAttachments.length]);
 
   const handleCaptureScreen = useCallback(async () => {
     try {
@@ -244,22 +418,21 @@ export function InputArea() {
   }, []);
 
   const handlePaste = useCallback(
-    (e: React.ClipboardEvent) => {
-      const items = e.clipboardData?.items;
-      if (!items) return;
-      const files: File[] = [];
-      for (const item of Array.from(items)) {
-        if (item.kind === 'file' && item.type.startsWith('image/')) {
-          const f = item.getAsFile();
-          if (f) files.push(f);
-        }
+    (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      const { files, text } = extractClipboardPayload(e.clipboardData);
+      if (files.length === 0) {
+        return;
       }
-      if (files.length > 0) {
-        e.preventDefault();
-        void addImageFiles(files);
+      e.preventDefault();
+      if (text) {
+        const el = textareaRef.current;
+        const start = el?.selectionStart;
+        const end = el?.selectionEnd;
+        setInput((prev) => insertTextAtSelection(prev, text, start, end));
       }
+      void addFiles(files);
     },
-    [addImageFiles],
+    [addFiles],
   );
 
   const stopStreaming = useCallback(() => {
@@ -275,16 +448,23 @@ export function InputArea() {
 
   const sendMessage = useCallback(async () => {
     const content = input.trim();
-    if ((!content && attachments.length === 0) || streamState.isStreaming) return;
+    const hasAttachments = attachments.length > 0 || fileAttachments.length > 0;
+    if ((!content && !hasAttachments) || streamState.isStreaming || uploadingFiles) return;
     if (!selectedModel) {
       toast.error('Pick a model first (⌘K)');
       return;
     }
 
     const attachedImages = attachments.map((a) => a.dataUrl);
-    const effectiveText = content || 'Please describe and analyze the attached image(s).';
+    const sentFiles: ChatFileAttachment[] = fileAttachments.map(({ id: _id, ...rest }) => rest);
+    const effectiveText =
+      content ||
+      (attachedImages.length > 0 && sentFiles.length === 0
+        ? 'Please describe and analyze the attached image(s).'
+        : 'Please analyze the attached file(s).');
     setInput('');
     setAttachments([]);
+    setFileAttachments([]);
 
     let convId = activeId;
     if (!convId) {
@@ -296,6 +476,7 @@ export function InputArea() {
       role: 'user',
       content: effectiveText,
       images: attachedImages.length > 0 ? attachedImages : undefined,
+      attachments: sentFiles.length > 0 ? sentFiles : undefined,
       timestamp: Date.now(),
     };
     addMessage(convId, userMsg);
@@ -304,16 +485,20 @@ export function InputArea() {
     const currentMessages = useAppStore.getState().messages;
     const boundedHistory = currentMessages.slice(-16);
     const apiMessages = boundedHistory.map((m) => {
+      const formattedText =
+        m.role === 'user'
+          ? formatMessageWithAttachments(m.content, m.attachments)
+          : m.content;
       if (m.role === 'user' && m.images && m.images.length > 0) {
         return {
           role: m.role,
           content: [
-            { type: 'text', text: m.content },
+            { type: 'text', text: formattedText },
             ...m.images.map((url) => ({ type: 'image_url', image_url: { url } })),
           ],
         };
       }
-      return { role: m.role, content: m.content };
+      return { role: m.role, content: formattedText };
     });
 
     const assistantMsg: ChatMessage = {
@@ -364,8 +549,9 @@ export function InputArea() {
 
     try {
       if (deepResearch) {
+        const researchQuery = formatMessageWithAttachments(effectiveText, sentFiles);
         for await (const ev of streamResearch(
-          content,
+          researchQuery,
           selectedModel,
           controller.signal,
         )) {
@@ -644,6 +830,8 @@ export function InputArea() {
   }, [
     input,
     attachments,
+    fileAttachments,
+    uploadingFiles,
     activeId,
     selectedModel,
     streamState.isStreaming,
@@ -672,180 +860,345 @@ export function InputArea() {
         e.preventDefault();
         setDragging(true);
       }}
-      onDragLeave={() => setDragging(false)}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+          setDragging(false);
+        }
+      }}
       onDrop={(e) => {
         e.preventDefault();
         setDragging(false);
         if (e.dataTransfer?.files?.length) {
-          void addImageFiles(e.dataTransfer.files);
+          void addFiles(e.dataTransfer.files);
         }
       }}
     >
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,.txt,.log,.md,.csv,.tsv,.json,.jsonl,.yaml,.yml,.xml,.html,.css,.js,.jsx,.ts,.tsx,.py,.pdf,.docx,.sql,.sh,.ps1,.bat,.ini,.conf,.toml"
         multiple
         hidden
         onChange={(e) => {
           if (e.target.files?.length) {
-            void addImageFiles(e.target.files);
+            void addFiles(e.target.files);
             e.target.value = '';
           }
         }}
       />
-      <div className="mb-2 flex flex-col gap-1">
-        <div className="flex items-center gap-2 flex-wrap">
-          <button
-            type="button"
-            onClick={() => setDeepResearch(!deepResearch)}
-            disabled={streamState.isStreaming}
-            aria-pressed={deepResearch}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs transition-colors cursor-pointer disabled:cursor-default disabled:opacity-50"
-            style={{
-              background: deepResearch ? 'var(--color-accent-subtle)' : 'transparent',
-              border: `1px solid ${deepResearch ? 'var(--color-accent)' : 'var(--color-border)'}`,
-              color: deepResearch ? 'var(--color-accent)' : 'var(--color-text-tertiary)',
-            }}
-            title={deepResearch ? 'Deep Research: on' : 'Deep Research: off'}
-          >
-            <Search size={12} />
-            Deep Research
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              const next = !(voiceOutputEnabled && voiceAutoplay);
-              updateSettings({ voiceOutputEnabled: next, voiceAutoplay: next });
-            }}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs transition-colors cursor-pointer"
-            style={{
-              background: voiceOutputEnabled && voiceAutoplay ? 'var(--color-accent-subtle)' : 'transparent',
-              border: `1px solid ${voiceOutputEnabled && voiceAutoplay ? 'var(--color-accent)' : 'var(--color-border)'}`,
-              color: voiceOutputEnabled && voiceAutoplay ? 'var(--color-accent)' : 'var(--color-text-tertiary)',
-            }}
-            title="Toggle streaming voice dictation output"
-          >
-            {voiceOutputEnabled && voiceAutoplay ? <Volume2 size={12} /> : <VolumeX size={12} />}
-            Voice Auto-Speak
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleCaptureScreen()}
-            disabled={streamState.isStreaming}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs transition-colors cursor-pointer"
-            style={{
-              background: 'transparent',
-              border: '1px solid var(--color-border)',
-              color: 'var(--color-text-tertiary)',
-            }}
-            title="Capture screen as explicit image attachment"
-          >
-            <Camera size={12} />
-            Capture Screen
-          </button>
-        </div>
-        {attachments.length > 0 && (
-          <div className="flex flex-wrap gap-2 mt-1">
-            {attachments.map((att) => (
-              <div
-                key={att.id}
-                className="relative group rounded-lg overflow-hidden border"
-                style={{ borderColor: 'var(--color-border)', background: 'var(--color-surface)' }}
+      {(attachments.length > 0 || fileAttachments.length > 0 || uploadingFiles) && (
+        <div className="mb-2 flex flex-wrap gap-2 items-center">
+          {attachments.map((att) => (
+            <div
+              key={att.id}
+              className="relative group rounded-lg overflow-hidden border"
+              style={{ borderColor: 'var(--color-border)', background: 'var(--color-surface)' }}
+            >
+              <img src={att.dataUrl} alt={att.name} className="h-14 w-14 object-cover" />
+              <button
+                type="button"
+                onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                className="absolute top-0.5 right-0.5 p-0.5 rounded-full cursor-pointer"
+                style={{ background: 'rgba(0,0,0,0.65)', color: 'white' }}
+                title="Remove image"
               >
-                <img src={att.dataUrl} alt={att.name} className="h-14 w-14 object-cover" />
-                <button
-                  type="button"
-                  onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
-                  className="absolute top-0.5 right-0.5 p-0.5 rounded-full cursor-pointer"
-                  style={{ background: 'rgba(0,0,0,0.65)', color: 'white' }}
-                  title="Remove image"
-                >
-                  <XIcon size={10} />
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-        {deepResearch && corpusSync.syncing && corpusSync.itemsSynced > 0 && (
-          <div
-            className="text-[11px] leading-snug"
-            style={{ color: 'var(--color-text-tertiary)' }}
-          >
-            Searching over{' '}
-            <span key={corpusSync.itemsSynced} className="sync-bump" style={{ color: 'var(--color-text-secondary)' }}>
-              {corpusSync.itemsSynced.toLocaleString()}
-            </span>{' '}
-            items — sync in progress, results will improve as more data is indexed.
-          </div>
-        )}
-      </div>
+                <XIcon size={10} />
+              </button>
+            </div>
+          ))}
+          {fileAttachments.map((att) => (
+            <div
+              key={att.id}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs"
+              style={{
+                borderColor: 'var(--color-border)',
+                background: 'var(--color-surface)',
+                color: 'var(--color-text-secondary)',
+              }}
+            >
+              <FileText size={13} style={{ color: 'var(--color-accent)', flexShrink: 0 }} />
+              <span className="max-w-[180px] truncate font-medium">{att.name}</span>
+              {att.kind === 'document' && typeof att.chunksAdded === 'number' && (
+                <span className="text-[10px]" style={{ color: 'var(--color-text-tertiary)' }}>
+                  ({att.chunksAdded} chunks)
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setFileAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                className="p-0.5 rounded-full cursor-pointer hover:opacity-80"
+                style={{ color: 'var(--color-text-tertiary)' }}
+                title="Remove file"
+              >
+                <XIcon size={12} />
+              </button>
+            </div>
+          ))}
+          {uploadingFiles && (
+            <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
+              Uploading file...
+            </span>
+          )}
+        </div>
+      )}
+      {deepResearch && corpusSync.syncing && corpusSync.itemsSynced > 0 && (
+        <div
+          className="mb-2 text-[11px] leading-snug"
+          style={{ color: 'var(--color-text-tertiary)' }}
+        >
+          Searching over{' '}
+          <span key={corpusSync.itemsSynced} className="sync-bump" style={{ color: 'var(--color-text-secondary)' }}>
+            {corpusSync.itemsSynced.toLocaleString()}
+          </span>{' '}
+          items — sync in progress, results will improve as more data is indexed.
+        </div>
+      )}
       <div
-        className="flex items-center gap-2 rounded-2xl px-4 py-3 transition-shadow"
+        className="flex flex-col gap-2 rounded-2xl px-4 py-3 transition-shadow"
         style={{
           background: 'var(--color-input-bg)',
           border: `1px solid ${dragging ? 'var(--color-accent)' : 'var(--color-input-border)'}`,
           boxShadow: 'var(--shadow-sm)',
         }}
       >
-        <button
-          type="button"
-          onClick={() => fileInputRef.current?.click()}
-          disabled={streamState.isStreaming}
-          className="p-1.5 rounded-lg transition-colors shrink-0 cursor-pointer"
-          style={{ color: 'var(--color-text-tertiary)' }}
-          title="Attach images (or drag/drop / Ctrl+V paste)"
-        >
-          <Paperclip size={16} />
-        </button>
         <textarea
           ref={textareaRef}
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
-          placeholder={selectedModel ? 'Message Stewpid...' : 'Pick a model first (⌘K)...'}
+          placeholder={selectedModel ? 'Ask anything, or run a command...' : 'Pick a model first (⌘K)...'}
           rows={1}
-          className="flex-1 bg-transparent outline-none resize-none text-sm leading-relaxed"
+          className="w-full bg-transparent outline-none resize-none text-sm leading-relaxed"
           style={{ color: 'var(--color-text)', maxHeight: '200px' }}
           disabled={streamState.isStreaming || modelLoading}
         />
-        {isCurrentChatStreaming ? (
-          <button
-            onClick={stopStreaming}
-            className="p-2 rounded-xl transition-colors shrink-0 cursor-pointer"
-            style={{ background: 'var(--color-error)', color: 'var(--color-on-accent)' }}
-            title="Stop generating"
-          >
-            <Square size={16} />
-          </button>
-        ) : (
-          <div className="flex items-center gap-1">
-            <MicButton
-              state={speechState}
-              onClick={handleMicClick}
-              disabled={micDisabled}
-              reason={micReason}
-            />
+        <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t" style={{ borderColor: 'var(--color-border)' }}>
+          <div className="flex items-center gap-1.5 flex-wrap">
             <button
-              onClick={sendMessage}
-              disabled={streamState.isStreaming || (!input.trim() && attachments.length === 0) || modelLoading || !selectedModel}
-              title={selectedModel ? 'Send message' : 'Pick a model first (⌘K)'}
-              className="p-2 rounded-xl transition-colors shrink-0 cursor-pointer disabled:opacity-30 disabled:cursor-default"
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              disabled={streamState.isStreaming}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium transition-colors cursor-pointer disabled:cursor-default disabled:opacity-50"
               style={{
-                background: input.trim() || attachments.length > 0 ? 'var(--color-accent)' : 'var(--color-bg-tertiary)',
-                color: input.trim() || attachments.length > 0 ? 'white' : 'var(--color-text-tertiary)',
+                background: 'var(--color-surface)',
+                border: '1px solid var(--color-border)',
+                color: 'var(--color-text-secondary)',
               }}
+              title="Switch model (⌘K)"
             >
-              <Send size={16} />
+              <Cpu size={12} style={{ color: 'var(--color-accent)' }} />
+              <span className="max-w-[160px] truncate">
+                {!selectedModel || selectedModel === 'auto' || selectedModel === 'coding combo'
+                  ? 'Auto (Prompt-Routed)'
+                  : selectedModel}
+              </span>
+              <ChevronDown size={11} className="opacity-70" />
+            </button>
+            {(() => {
+              const activeMode = EXECUTION_MODES.find((m) => m.value === executionMode) ?? EXECUTION_MODES[1];
+              const ActiveIcon = activeMode.icon;
+              const isTurbo = activeMode.value === 'turbo';
+              const isReview = activeMode.value === 'review';
+              return (
+                <div ref={execMenuRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setExecMenuOpen((o) => !o)}
+                    disabled={streamState.isStreaming}
+                    aria-haspopup="listbox"
+                    aria-expanded={execMenuOpen}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium transition-colors cursor-pointer disabled:cursor-default disabled:opacity-50"
+                    style={{
+                      background: isTurbo
+                        ? 'rgba(245, 158, 11, 0.12)'
+                        : isReview
+                          ? 'var(--color-accent-subtle)'
+                          : 'transparent',
+                      border: `1px solid ${
+                        isTurbo
+                          ? 'rgba(245, 158, 11, 0.55)'
+                          : isReview
+                            ? 'var(--color-accent)'
+                            : 'var(--color-border)'
+                      }`,
+                      color: isTurbo
+                        ? '#f59e0b'
+                        : isReview
+                          ? 'var(--color-accent)'
+                          : 'var(--color-text-secondary)',
+                    }}
+                    title={`Execution Mode: ${activeMode.label} — ${activeMode.description}`}
+                  >
+                    <ActiveIcon size={12} />
+                    <span>{activeMode.label}</span>
+                    <ChevronDown size={11} className="opacity-70" />
+                  </button>
+                  {execMenuOpen && (
+                    <div
+                      role="listbox"
+                      aria-label="Execution Mode"
+                      className="absolute bottom-full left-0 mb-1.5 z-50 w-72 rounded-xl p-1.5 shadow-lg"
+                      style={{
+                        background: 'var(--color-surface)',
+                        border: '1px solid var(--color-border)',
+                      }}
+                    >
+                      <div
+                        className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider"
+                        style={{ color: 'var(--color-text-tertiary)' }}
+                      >
+                        Execution Mode
+                      </div>
+                      {EXECUTION_MODES.map((opt) => {
+                        const Icon = opt.icon;
+                        const selected = opt.value === executionMode;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="option"
+                            aria-selected={selected}
+                            onClick={() => {
+                              setExecutionMode(opt.value);
+                              setExecMenuOpen(false);
+                            }}
+                            className="w-full flex items-start gap-2.5 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer"
+                            style={{
+                              background: selected ? 'var(--color-accent-subtle)' : 'transparent',
+                              color: 'var(--color-text)',
+                            }}
+                          >
+                            <Icon
+                              size={14}
+                              className="mt-0.5 shrink-0"
+                              style={{
+                                color:
+                                  opt.value === 'turbo'
+                                    ? '#f59e0b'
+                                    : selected
+                                      ? 'var(--color-accent)'
+                                      : 'var(--color-text-tertiary)',
+                              }}
+                            />
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-center justify-between gap-2 text-xs font-medium">
+                                <span>{opt.label}</span>
+                                {selected && <Check size={12} style={{ color: 'var(--color-accent)' }} />}
+                              </div>
+                              <div
+                                className="text-[11px] leading-snug mt-0.5"
+                                style={{ color: 'var(--color-text-tertiary)' }}
+                              >
+                                {opt.description}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+            <button
+              type="button"
+              onClick={() => setPermOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs transition-colors cursor-pointer"
+              style={{
+                background: 'transparent',
+                border: '1px solid var(--color-border)',
+                color: 'var(--color-text-secondary)',
+              }}
+              title="Open Permissions & MCP Computer-Use Centre"
+            >
+              <ShieldCheck size={12} />
+              <span>MCP &amp; Permissions</span>
+              <span
+                className="inline-block w-1.5 h-1.5 rounded-full"
+                style={{
+                  background: mcpReady === true ? '#22c55e' : mcpReady === false ? '#f59e0b' : 'var(--color-text-tertiary)',
+                }}
+              />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !(voiceOutputEnabled && voiceAutoplay);
+                updateSettings({ voiceOutputEnabled: next, voiceAutoplay: next });
+              }}
+              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-full text-xs transition-colors cursor-pointer"
+              style={{
+                background: voiceOutputEnabled && voiceAutoplay ? 'var(--color-accent-subtle)' : 'transparent',
+                border: `1px solid ${voiceOutputEnabled && voiceAutoplay ? 'var(--color-accent)' : 'var(--color-border)'}`,
+                color: voiceOutputEnabled && voiceAutoplay ? 'var(--color-accent)' : 'var(--color-text-tertiary)',
+              }}
+              title="Toggle streaming voice output"
+            >
+              {voiceOutputEnabled && voiceAutoplay ? <Volume2 size={12} /> : <VolumeX size={12} />}
+              <span className="hidden sm:inline">Voice</span>
             </button>
           </div>
-        )}
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleCaptureScreen()}
+              disabled={streamState.isStreaming}
+              className="p-1.5 rounded-lg transition-colors shrink-0 cursor-pointer disabled:opacity-40"
+              style={{ color: 'var(--color-text-tertiary)' }}
+              title="Capture screen as image attachment"
+            >
+              <Camera size={16} />
+            </button>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={streamState.isStreaming || uploadingFiles}
+              className="p-1.5 rounded-lg transition-colors shrink-0 cursor-pointer disabled:opacity-40"
+              style={{ color: 'var(--color-text-tertiary)' }}
+              title="Attach files or images (or drag/drop / Ctrl+V paste)"
+            >
+              <Paperclip size={16} />
+            </button>
+            {isCurrentChatStreaming ? (
+              <button
+                onClick={stopStreaming}
+                className="p-2 rounded-xl transition-colors shrink-0 cursor-pointer"
+                style={{ background: 'var(--color-error)', color: 'var(--color-on-accent)' }}
+                title="Stop generating"
+              >
+                <Square size={16} />
+              </button>
+            ) : (
+              <>
+                <MicButton
+                  state={speechState}
+                  onClick={handleMicClick}
+                  disabled={micDisabled}
+                  reason={micReason}
+                />
+                <button
+                  onClick={sendMessage}
+                  disabled={streamState.isStreaming || uploadingFiles || (!input.trim() && attachments.length === 0 && fileAttachments.length === 0) || modelLoading || !selectedModel}
+                  title={selectedModel ? 'Send message' : 'Pick a model first (⌘K)'}
+                  className="p-2 rounded-xl transition-colors shrink-0 cursor-pointer disabled:opacity-30 disabled:cursor-default"
+                  style={{
+                    background: input.trim() || attachments.length > 0 || fileAttachments.length > 0 ? 'var(--color-accent)' : 'var(--color-bg-tertiary)',
+                    color: input.trim() || attachments.length > 0 || fileAttachments.length > 0 ? 'white' : 'var(--color-text-tertiary)',
+                  }}
+                >
+                  <Send size={16} />
+                </button>
+              </>
+            )}
+          </div>
+        </div>
       </div>
+      <PermissionCenterModal open={permOpen} initialTab="filesystem" onClose={() => setPermOpen(false)} />
       <div className="flex items-center justify-center mt-2 text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
         <span>
           <kbd className="font-mono">Enter</kbd> to send &middot;{' '}
-          <kbd className="font-mono">Shift+Enter</kbd> for new line &middot; Drop/paste images
+          <kbd className="font-mono">Shift+Enter</kbd> for new line &middot; Drop/paste files &amp; images
         </span>
       </div>
     </div>
